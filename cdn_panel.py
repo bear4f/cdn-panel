@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import cdn_backup
+import cdn_certs
 import cdn_cf
 import cdn_common as c
 import cdn_lists
@@ -46,7 +47,7 @@ SITE_FIELDS = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_p
 OPTION_NAMES = {
     "hsts_days": "HSTS", "upgrade_insecure": "自动升级 HTTPS", "ignore_query": "忽略参数", "browser_ttl": "浏览器缓存", "dev_until": "开发模式",
     "ip_allow": "IP 白名单", "ip_deny": "IP 黑名单", "ua_deny": "浏览器标识黑名单", "hotlink": "防盗链", "hotlink_allow": "防盗链",
-    "hotlink_empty": "防盗链", "waf": "攻击拦截", "waf_skip": "攻击拦截", "limits": "限速", "rules": "页面规则", "res_headers": "响应头",
+    "hotlink_empty": "防盗链", "waf": "WAF 防火墙", "waf_skip": "WAF 防火墙", "limits": "限速", "rules": "页面规则", "res_headers": "响应头",
     "req_headers": "请求头", "sec_headers": "安全响应头", "hide_origin": "隐藏源站信息", "host_header": "回源域名", "origin_verify": "源站证书校验",
     "origins": "其他源站", "sticky": "固定源站", "guard": "防刷模式",
     "xmlrpc_off": "登录保护", "login_limit": "登录保护", "geo_mode": "国家和地区", "geo_list": "国家和地区", "geo_act": "国家和地区", "lists": "恶意 IP 名单",
@@ -68,6 +69,8 @@ CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT
   is_primary INT DEFAULT 0, token_hash TEXT, join_hash TEXT, join_expires INT, last_seen INT DEFAULT 0,
   applied TEXT, error TEXT, stats TEXT, health TEXT, certs TEXT, cert_errors TEXT, last_batch TEXT, created INT);
 CREATE TABLE IF NOT EXISTS certs(domain TEXT PRIMARY KEY, fp TEXT, fullchain TEXT, privkey TEXT);
+CREATE TABLE IF NOT EXISTS own_certs(domain TEXT PRIMARY KEY, fp TEXT, fullchain TEXT, privkey TEXT, info TEXT, created INT);
+CREATE TABLE IF NOT EXISTS cert_asks(domain TEXT PRIMARY KEY, id TEXT, kind TEXT, ts INT, state TEXT, message TEXT, done INT);
 CREATE TABLE IF NOT EXISTS traffic(ts INT, node INT, domain TEXT, req INT, bytes INT, hits INT, hit_bytes INT,
   e4 INT, e5 INT, PRIMARY KEY(ts, node, domain));
 CREATE TABLE IF NOT EXISTS net(ts INT, node INT, rx INT, tx INT, PRIMARY KEY(ts, node));
@@ -464,7 +467,7 @@ class Updater:
 class Panel:
     def __init__(self, store):
         self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
-        self.lists = cdn_lists.Lists(store)
+        self.lists, self.certs = cdn_lists.Lists(store), cdn_certs.Certs(self, ApiError)
         store.country = lambda ip: self.lists.country.find(ip)
         self.cf, self.backup, self.totp_new = cdn_cf.Failover(self), cdn_backup.Backup(self, LOCK), None
 
@@ -595,7 +598,7 @@ class Panel:
         with LOCK:
             self.site(domain)
             self.s.run("DELETE FROM sites WHERE domain=?", domain)
-            for table in ("certs", "jobs", "requests"):
+            for table in ("certs", "own_certs", "cert_asks", "jobs", "requests"):
                 self.s.run(f"DELETE FROM {table} WHERE domain=?", domain)
             self.s.bump()
             self.s.event(actor, f"删除域名 {domain}")
@@ -896,7 +899,7 @@ class Panel:
         if batch and batch["id"] != node["last_batch"]:
             self._traffic(node["id"], batch, known)
             self.s.run("UPDATE nodes SET last_batch=? WHERE id=?", str(batch["id"])[:64], node["id"])
-        certs = {d: {"fp": str(i["fp"])[:64], "expires": int(i["expires"])}
+        certs = {d: {"fp": str(i["fp"])[:64], "expires": int(i["expires"]), "start": int(i.get("start") or 0), "issuer": str(i.get("issuer") or "")[:80]}
                  for d, i in body.get("certs", {}).items() if d in known}
         health = {d: {k: v for k, v in h.items() if k in ("code", "ms", "error", "at", "list")}
                   for d, h in body.get("health", {}).items() if d in known}
@@ -907,7 +910,7 @@ class Panel:
             self.s.event(node["name"], "配置未生效：" + error[:200])
         self.s.run("UPDATE nodes SET last_seen=?, applied=?, error=?, stats=?, health=?, certs=?, cert_errors=? WHERE id=?",
                    now(), str(body.get("applied")), error, json.dumps(body.get("stats", {})), json.dumps(health),
-                   json.dumps(certs), json.dumps({d: str(e)[:200] for d, e in body.get("cert_errors", {}).items() if d in known}),
+                   json.dumps(certs), json.dumps({d: str(e)[:400] for d, e in body.get("cert_errors", {}).items() if d in known}),
                    node["id"])
         primary = next((n for n in nodes if n["is_primary"]), None)
         resp = {"version": self.s.get("version", "0"), "sites": [{k: s[k] for k in SITE_FIELDS} for s in sites],
@@ -919,24 +922,28 @@ class Panel:
         resp["jobs"] = [{"id": j["id"], "domain": j["domain"], "kind": j["kind"], "paths": json.loads(j["paths"])} for j in
                         self.s.all("SELECT * FROM jobs WHERE kind<>'all' AND ts>=? AND ts>? ORDER BY id", node["created"], now() - 14 * 86400)
                         if str(node["id"]) not in json.loads(j["done"])][:20]
-        stored = {r["domain"]: r for r in self.s.all("SELECT * FROM certs")}
         if node["is_primary"]:
+            self.certs.take(node, body.get("cert_done") or {})
+        own = self.certs.own()
+        stored = {r["domain"]: r for r in self.s.all("SELECT * FROM certs")}
+        given = {**stored, **own}
+        if node["is_primary"]:
+            resp["own"] = sorted(own)
+            resp["cert_asks"] = self.certs.waiting(names)
             for d, pair in body.get("cert_files", {}).items():
-                if d in names and d in certs and len(nodes) > 1:
+                if d in names and d in certs and d not in own and len(nodes) > 1:
                     full, key = str(pair["fullchain"]), str(pair["privkey"])
                     if sha(full) == certs[d]["fp"]:
                         self.s.run("INSERT OR REPLACE INTO certs VALUES(?,?,?,?)", d, certs[d]["fp"], full, key)
                         stored[d] = {"fp": certs[d]["fp"]}
             if len(nodes) > 1:
-                resp["want_certs"] = [d for d in names if d in certs and
+                resp["want_certs"] = [d for d in names if d in certs and d not in own and
                                       (d not in stored or stored[d]["fp"] != certs[d]["fp"])]
             ips = {n["ip"] for n in nodes}
-            # ask for a certificate only once DNS really points here, to stay clear of issuance limits
-            resp["issue"] = [d for d in names if (d not in certs or certs[d]["expires"] < now() + 20 * 86400)
-                             and self.dns.result.get(d) and set(self.dns.result[d]) <= ips]
-        else:
-            resp["certs"] = {d: {"fullchain": r["fullchain"], "privkey": r["privkey"]} for d, r in stored.items()
-                             if d in names and certs.get(d, {}).get("fp") != r["fp"]}
+            resp["issue"] = [d for d in names if d not in own and self.certs.due(certs.get(d)) and self.certs.pointed(d, ips)]
+            given = own
+        resp["certs"] = {d: {"fullchain": r["fullchain"], "privkey": r["privkey"]} for d, r in given.items()
+                         if d in names and certs.get(d, {}).get("fp") != r["fp"]}
         return resp
 
     def _job_results(self, node, results):
@@ -1016,7 +1023,7 @@ class Panel:
                 raise ApiError(400, "规则的名称不对")
             new = c.tune({g: {**v, **given.get(g, {})} for g, v in old.items()})
             if "waf" in raw and not isinstance(raw["waf"], dict):
-                raise ApiError(400, "攻击拦截的设置格式不对")
+                raise ApiError(400, "WAF 防火墙的设置格式不对")
             fresh = c.clean_waf({**waf, **raw.get("waf", {})})  # everything is checked before anything is stored
             for g, (title, _, rows) in c.TUNE.items():
                 said += [f"{title}·{row[4]} {old[g][k]} → {new[g][k]}" for k, row in rows.items() if new[g][k] != old[g][k]]
@@ -1190,7 +1197,7 @@ class Panel:
         nodes, conf, rule = self.nodes_view(), self.guard(), self.rules()[0]["plan"]
         ips = {n["ip"] for n in nodes}
         per = {r["domain"]: r for r in self.s.all(f"SELECT domain, {cols} FROM traffic WHERE ts>=? GROUP BY domain", start)}
-        sites = []
+        sites, own = [], self.certs.own()
         for s in self.s.sites():
             d = s["domain"]
             found = self.dns.result.get(d)
@@ -1200,13 +1207,28 @@ class Panel:
             sites.append({**{k: s[k] for k in SITE_FIELDS}, "enabled": bool(s["enabled"]), "buffering": bool(s["buffering"]),
                           "dns": dns, "dns_ips": found or [],
                           "plan": rules.plan(d, found, nodes, rule) if s["enabled"] and found is not None else None, "cert_expires": min(certs) if certs else None,
-                          "cert_error": next((n["cert_errors"][d] for n in nodes if d in n["cert_errors"]), None),
+                          "cert_error": None if d in own else next((n["cert_errors"][d] for n in nodes if d in n["cert_errors"]), None), "cert_own": d in own,
+                          "cert_start": next((n["certs"][d].get("start") for n in nodes if d in n["certs"]), 0),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
         return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(),
                 "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
+
+    def flow(self, domain=None):
+        """What each check of a request did in the last 24 hours, and the settings that belong to no single domain."""
+        if domain:
+            self.site(domain)
+        since, conf, waf = now() - 86400, self.guard(), self.rules()[1]
+        only, args = (" AND domain=?", (domain,)) if domain else ("", ())
+        with self.s.reader() as read:
+            acts = {r["act"]: {"n": r["n"], "seen": r["seen"]} for r in read(
+                f"SELECT act, sum(blocked) n, sum(blocked=0) seen FROM requests WHERE ts>?{only} AND act<>'' GROUP BY act", since, *args)}
+            total = read(f"SELECT coalesce(sum(req),0) n FROM traffic WHERE ts>?{only}", since, *args)[0]["n"]
+            bans = read(f"SELECT count(DISTINCT ip) n FROM bans WHERE ts>? AND node IS NOT NULL{only}", since, *args)[0]["n"]
+        return {"acts": acts, "total": total, "bans": bans, "guard": conf["on"], "ban": conf["on"] and conf["ban"],
+                "lists": {k: v for k, v in self.lists.modes().items()}, "waf_types": len(c.WAF_NAMES) - len(waf["off"]), "waf_own": len(waf["own"])}
 
     def logs(self, domain, q):
         """Single requests, newest first."""
@@ -1521,6 +1543,19 @@ class Handler(BaseHTTPRequestHandler):
             case ("GET", "sites", domain, "page", kind) if kind in ("down", "maint"):
                 # the page as visitors get it, kept away from everything that belongs to the panel
                 return self.send(200, c.page(p.site(domain), kind).encode(), "text/html", policy="sandbox; default-src https: data: 'unsafe-inline'")
+            case ("GET", "flow"):
+                return self.send(200, p.flow(query.get("domain", [None])[0]))
+            case ("GET", "certs"):
+                return self.send(200, p.certs.view())
+            case ("POST", "certs", "test"):
+                return self.send(200, p.certs.ask("", "test", actor))
+            case ("POST", "certs", domain, "check"):
+                got = p.certs.check(domain, data)
+                return self.send(200, {k: got[k] for k in ("names", "start", "expires", "issuer", "trusted", "why")})
+            case ("PUT", "certs", domain):
+                p.certs.upload(domain, data, actor)
+            case ("POST", "certs", domain, kind):
+                return self.send(200, p.certs.ask(domain, kind, actor))
             case ("GET", "lists"):
                 return self.send(200, p.lists.view())
             case ("PUT", "lists"):

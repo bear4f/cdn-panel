@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.5.0"  # same as the VERSION file
+VERSION = "1.6.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -23,6 +23,12 @@ PROFILES = {
     "static": rf"\.{STATIC_EXT}$",
     "off": None,
 }
+
+
+def renew_before(start, expires):
+    """Seconds before its end by which a certificate should have been replaced. certbot does it after two thirds of the lifetime,
+    or 30 days ahead, so whatever is still in use later than this needs help. Lifetimes are getting shorter, hence a share of them."""
+    return min(20 * 86400, max(0, expires - start) // 4) if start else 20 * 86400
 
 
 def clean_domain(value):
@@ -351,7 +357,7 @@ def clean_options(raw):
     if o["guard"] not in ("off", "auto", "strict"):
         raise ValueError("防刷模式不对")
     if o["waf"] not in ("off", "log", "block"):
-        raise ValueError("攻击拦截的模式不对")
+        raise ValueError("WAF 防火墙的模式不对")
     o["waf_skip"] = clean_list(o["waf_skip"], clean_path, 50, "不检查的路径")
     o["limits"] = clean_rows(o["limits"], clean_limit, 5, "限速规则")
     o["login_limit"] = clean_int(o["login_limit"], 0, 60, "每分钟登录次数")

@@ -4,6 +4,7 @@ Not included: logs, traffic history, the login password and two-step login. A ba
 """
 import calendar
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import time
 import zlib
 from urllib.parse import urlsplit
 
+import cdn_certs
 import cdn_cf
 import cdn_common as c
 import cdn_lists
@@ -24,6 +26,7 @@ NAME = re.compile(r"(auto|hand|before)-(\d{8}-\d{6})\.json\.gz")
 SITE = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_profile", "cache_days", "max_upload_mb", "buffering", "enabled", "cache_version", "options", "created")
 NODE = ("id", "name", "region", "ip", "is_primary", "token_hash", "limit_gb", "probe_id", "cut", "created")
 CERT = ("domain", "fp", "fullchain", "privkey")
+OWN = (*CERT, "info", "created")
 KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token")
 
 
@@ -37,7 +40,7 @@ class Backup(threading.Thread):
     # ---------- files ----------
     def pack(self):
         with self.db_lock:  # one moment for all tables
-            rows = {name: self.s.all(f"SELECT {','.join(cols)} FROM {name}") for name, cols in (("sites", SITE), ("nodes", NODE), ("certs", CERT))}
+            rows = {name: self.s.all(f"SELECT {','.join(cols)} FROM {name}") for name, cols in (("sites", SITE), ("nodes", NODE), ("certs", CERT), ("own_certs", OWN))}
             rows["settings"] = {k: v for k in KEYS if (v := self.s.get(k)) is not None}
             rev = int(self.s.get("version", 0))
         return gzip.compress(json.dumps({"app": "cdn-panel", "format": FORMAT, "version": c.VERSION, "at": int(time.time()), "rev": rev, "tables": rows}, ensure_ascii=False).encode(), mtime=0)
@@ -123,7 +126,7 @@ class Backup(threading.Thread):
     def clean(t, trusted):
         """Everything from the file goes through the same checks as input on the page."""
         text = lambda v, n: str(v or "")[:n]
-        sites, nodes, certs = [], [], []
+        sites, nodes, certs, own = [], [], [], []
         for r in t["sites"]:
             options = r.get("options") or "{}"
             s = c.clean_site({**{k: r[k] for k in SITE if k in r and k not in ("created", "options")}, "options": c.clean_options(json.loads(options) if isinstance(options, str) else options)})
@@ -149,6 +152,16 @@ class Backup(threading.Thread):
                 if not re.fullmatch(r"[0-9A-Za-z:]{8,128}", str(r["fp"])) or not all(str(r[k]).startswith("-----BEGIN ") and len(r[k]) < 65536 for k in ("fullchain", "privkey")):
                     raise ValueError(f"备份里 {r['domain']} 的证书不对")
                 certs.append({k: r[k] for k in CERT})
+        for r in t.get("own_certs") or []:  # not there in backups made before 1.6.0
+            if r.get("domain") in names:
+                try:
+                    got = cdn_certs.inspect(r["fullchain"], r["privkey"], r["domain"])
+                except ValueError as exc:
+                    if "过期" in str(exc):
+                        continue  # of no use any more; the automatic one takes over
+                    raise ValueError(f"备份里 {r['domain']} 的证书不对：{exc}") from None
+                own.append({"domain": r["domain"], "fp": hashlib.sha256(got["fullchain"].encode()).hexdigest(), "fullchain": got["fullchain"], "privkey": got["privkey"],
+                            "info": json.dumps({k: got[k] for k in ("names", "start", "expires", "issuer", "trusted", "why")}), "created": int(r.get("created") or time.time())})
         got = {k: str(v) for k, v in t["settings"].items() if k in KEYS}
         for k in ("lists", "guard", "tune", "waf", "cf"):
             if got.get(k) and not isinstance(json.loads(got[k]), dict):
@@ -170,7 +183,7 @@ class Backup(threading.Thread):
                 raise ValueError("备份里的探针设置不对")
             if not trusted:  # only the command line may point the monitor at an internal address
                 got["probe_private"] = "0"
-        return sites, nodes, certs, got
+        return sites, nodes, certs, own, got
 
     def parse(self, data, trusted):
         raw = self.unpack(data)
@@ -180,7 +193,7 @@ class Backup(threading.Thread):
             raise ValueError("备份的内容不完整") from None
 
     def restore(self, data, actor, trusted=False):
-        raw, (sites, nodes, certs, got) = self.parse(data, trusted)
+        raw, (sites, nodes, certs, own, got) = self.parse(data, trusted)
         saved = self.make("before")
         put = lambda table, row: self.s.run(f"INSERT INTO {table}({','.join(row)}) VALUES({','.join('?' * len(row))})", *row.values())
         with self.db_lock:
@@ -189,7 +202,8 @@ class Backup(threading.Thread):
                 was = {n["ip"]: n for n in self.s.all("SELECT * FROM nodes")}
                 seen = {s["domain"]: s["cache_version"] for s in self.s.all("SELECT domain,cache_version FROM sites")}
                 have = {r["domain"]: r for r in self.s.all("SELECT * FROM certs")}
-                for table in ("sites", "nodes", "certs"):
+                have_own = {r["domain"]: r for r in self.s.all("SELECT * FROM own_certs")}
+                for table in ("sites", "nodes", "certs", "own_certs", "cert_asks"):
                     self.s.run(f"DELETE FROM {table}")
                 for s in sites:  # never go back to an older cache number, nodes would show old pages
                     put("sites", {**s, "cache_version": max(s["cache_version"], seen.get(s["domain"], 0))})
@@ -199,7 +213,11 @@ class Backup(threading.Thread):
                     if old.get("id") != n["id"]:
                         self.s.run("DELETE FROM quality WHERE node=?", n["id"])
                 for r in certs:  # the one in use is at least as fresh as the one in the backup
-                    put("certs", have.get(r["domain"], r))
+                    if r["domain"] not in {x["domain"] for x in own}:
+                        put("certs", have.get(r["domain"], r))
+                for r in own:
+                    now = have_own.get(r["domain"])
+                    put("own_certs", now if now and json.loads(now["info"])["expires"] > json.loads(r["info"])["expires"] else r)
                 for d in set(seen) - {s["domain"] for s in sites}:
                     for table in ("jobs", "requests"):
                         self.s.run(f"DELETE FROM {table} WHERE domain=?", d)

@@ -73,7 +73,7 @@ for i, name, extra in ((4, "首尔 1", dict(build="old", version="1.1.9")), (5, 
     s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", P.sha(str(i)), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
 st["version"] = C.VERSION; s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st)); s.run("UPDATE nodes SET applied=?", s.get("version"))
 P.UPDATES = d; Path(d, "ready").touch()
-P.Updater.fetch = lambda self, url, accept="": "1.6.0" if url.endswith("VERSION") else "a" * 40
+P.Updater.fetch = lambda self, url, accept="": "1.7.0" if url.endswith("VERSION") else "a" * 40
 def pretend():
     tried = set()
     while True:
@@ -84,9 +84,12 @@ def pretend():
             if told and n["id"] == 5: tried.add(5)
             if told and told["state"] == "done": s.run("UPDATE nodes SET stats=? WHERE id=?", json.dumps({**json.loads(n["stats"]), "build": P.node_build(), "version": C.VERSION}), n["id"])
             with P.LOCK: p._update(n, dict(update=told, stats={}))
+        for a in s.all("SELECT * FROM cert_asks WHERE state='wait'"):
+            said = {"test": "测试通过，到期前会自动续期", "renew": "已换成新证书", "auto": "已换回自动证书"}[a["kind"]]
+            with P.LOCK: p.certs.take(s.one("SELECT * FROM nodes WHERE id=1"), {a["id"]: dict(ok=a["domain"] != "chat.example.com", message=said if a["domain"] != "chat.example.com" else "Let's Encrypt 连不上域名的 80 端口，请检查节点的防火墙")})
         if os.path.exists(p.updater.request):
             os.remove(p.updater.request)
-            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.6.0"))); time.sleep(wait)
+            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.7.0"))); time.sleep(wait)
 threading.Thread(target=pretend, daemon=True).start()
 P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"], "blog.example.com": []}.get(d, ["192.0.2.1"])
 # failover and backups: a pretend Cloudflare where one domain has already been moved off the machine that is offline
@@ -97,5 +100,14 @@ def cloud(token, method, path, body=None):
 p.cf.call, p.cf.reach = cloud, lambda ip, domain: ip != "192.0.2.2"
 s.set("cf_token", "demo-" * 8); s.set("cf", json.dumps({"on": True, "sites": ["app.example.com", "shop.example.com"]}))
 s.set("cf_state", json.dumps({"app.example.com": {"times": [now - 5400], "moved": {"at": now - 5400, "from": [{"content": "192.0.2.2", "ttl": 1, "proxied": False}], "to": ["192.0.2.1"], "why": "东京 1 离线"}}}))
+# certificates: two renewed by themselves, one that cannot be had, one uploaded by hand that ends soon and has not reached every node
+p.save_site(dict(domain="img.example.com", origin_host="198.51.100.6", origin_port=80, cache_profile="static"), "管理员")
+auto = {x: dict(fp="x", start=now - 10 * 86400, expires=now + 80 * 86400, issuer="Let's Encrypt R12", names=[x]) for x in ("shop.example.com", "app.example.com")}
+own = dict(start=now - 345 * 86400, expires=now + 20 * 86400, issuer="DigiCert Global G2", names=["*.example.com", "example.com"], why="")
+s.run("INSERT INTO own_certs(domain,fp,fullchain,privkey,info,created) VALUES('img.example.com','own','','',?,?)", json.dumps(own), now - 345 * 86400)
+for i, fp in ((1, "own"), (2, "old"), (4, "own"), (5, "own")): s.run("UPDATE nodes SET certs=? WHERE id=?", json.dumps({**auto, "img.example.com": {**own, "fp": fp}}), i)
+s.run("UPDATE nodes SET cert_errors=? WHERE id=1", json.dumps({"chat.example.com": "证书申请失败：Let's Encrypt 连不上域名的 80 端口，请检查节点的防火墙和域名的 AAAA 记录。北京时间 12-24 18:30 自动重试"}))
+s.run("INSERT INTO cert_asks(domain,id,kind,ts,state,message,done) VALUES('shop.example.com','1','test',?,'ok','测试通过，到期前会自动续期',?)", now - 7200, now - 7160)
+s.run("UPDATE nodes SET applied=?", s.get("version"))
 p.backup.make("hand")
 P.serve()

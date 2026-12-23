@@ -11,6 +11,7 @@ const ICON = {
   gauge: 'M4 18a9 9 0 1 1 16 0M12 14l4-5', shield: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4', sync: 'M20 11a8 8 0 0 0-14.5-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 4L20 15M20 20v-5h-5', find: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M16 16l5 5', user: 'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8M5 20c1-4 4-5 7-5s6 1 7 5',
   book: 'M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2v14',
   sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6 19 19M19 5l-1.4 1.4M6.4 17.6 5 19', moon: 'M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5', half: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 3v18M12 7h7M12 12h9M12 17h7',
+  cert: 'M5 4h14v11H5zM8.5 8h7M8.5 11h4M10 15v6l2-1.5 2 1.5v-6', down: 'M12 5v14M6 13l6 6 6-6', next: 'M5 12h14M13 6l6 6-6 6',
   wait: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 7v5l3 2', back: 'M15 6l-6 6 6 6', out: 'M10 4H5v16h5M15 8l4 4-4 4M19 12H9',
 };
 const PROFILE = { wordpress: 'WordPress（主题、插件、图片）', app: '网页应用（/assets/ 下的文件）', static: '所有静态文件', off: '不缓存' };
@@ -225,7 +226,8 @@ function certTag(x, t) {
   if (!x.enabled) return null;
   if (!x.cert_expires) return tag(x.cert_error ? 'bad' : 'warn', x.cert_error ? 'x' : 'wait', x.cert_error ? '证书申请失败' : '等待证书');
   const days = Math.floor((x.cert_expires - t) / 86400);
-  return days < 14 ? tag('bad', 'warn', `证书剩 ${days} 天`) : tag('good', 'lock', 'HTTPS 正常');
+  if (days < 0) return tag('bad', 'warn', '证书已过期');
+  return certLate(x.cert_own, x.cert_start, x.cert_expires, t) ? tag(x.cert_own && days > 7 ? 'warn' : 'bad', 'warn', `证书剩 ${days} 天`) : tag('good', 'lock', 'HTTPS 正常');
 }
 const siteTags = (x, t) => h('div', { class: 'tags' }, x.enabled ? tag(...DNS[x.dns]) : tag('', 'x', '已停用'), x.enabled && x.options.maint && tag('warn', 'wait', '维护中'), originTag(x), certTag(x, t));
 function problems(d) {
@@ -249,7 +251,8 @@ function siteProblems(x) {
   if (x.enabled) {
     if (x.health.length && x.health.every(i => !i.code || i.code >= 500)) out.push(`${x.domain} 的源站无法正常访问（${x.health[0].error || '返回 ' + x.health[0].code}）。`);
     else for (const i of x.health) if (i.list?.length > 1 && (!i.list[0].code || i.list[0].code >= 500)) { out.push(`${x.domain} 的主源站 ${i.list[0].addr} 异常，访客正在使用其他源站。`); break; }
-    if (x.cert_error) out.push(`${x.domain}：${x.cert_error}`);
+    if (x.cert_error) out.push(h('span', {}, `${x.domain}：${x.cert_error}。`, h('a', { href: '#/certs', class: 'strong' }, '去处理')));
+    else if (x.cert_own && x.cert_expires && x.cert_expires < Date.now() / 1000 + 30 * 86400) out.push(h('span', {}, `${x.domain} 的证书是自己上传的，${cn(x.cert_expires, ymd)} 到期，不会自动续期。`, h('a', { href: '#/certs', class: 'strong' }, '去更换')));
   }
   return out;
 }
@@ -391,7 +394,7 @@ function batchBox(d) {
     const r = await api('batch', 'POST', { domains, ...body }); dl.close(); toast(done(r.count)); render(true);
   };
   const f = form([h('div', { class: 'row' }, h('label', { class: 'pickall' }, all, '全选'), sum), list,
-    h('h2', {}, '修改设置'), h('div', { class: 'two' }, field('防刷', select('guard', '', { ...same, ...GMODE })), field('攻击拦截', select('waf', '', { ...same, ...WMODE })),
+    h('h2', {}, '修改设置'), h('div', { class: 'two' }, field('防刷', select('guard', '', { ...same, ...GMODE })), field('WAF 防火墙', select('waf', '', { ...same, ...WMODE })),
       field('关闭 xmlrpc.php', select('xmlrpc_off', '', yes)), field('每分钟最多登录几次', select('login_limit', '', { ...same, n0: LOGIN[0], n3: LOGIN[3], n5: LOGIN[5], n10: LOGIN[10], n20: LOGIN[20] })),
       field('访客浏览器里保存多久', select('browser_ttl', '', { ...same, ...Object.fromEntries(Object.entries(TTL).map(([k, v]) => ['n' + k, v])) })), field('添加安全响应头', select('sec_headers', '', yes)), field('隐藏源站程序信息', select('hide_origin', '', yes)), field('使用恶意 IP 名单', select('lists', '', yes)), field('每个下载最快', select('rate_kb', '', { ...same, ...Object.fromEntries(Object.entries(RATE).map(([k, v]) => ['n' + k, v])) })), field('错误页', select('err_page', '', { ...same, ...EPAGE })), field('维护模式', select('maint', '', yes)))], '保存修改', async v => {
     const set = {};
@@ -451,7 +454,7 @@ const siteForm = (x, ...cards) => { const f = form(cards, '保存设置', async 
   for (const k in v) (k in x.options ? body.options : body)[k] = v[k];
   await api('sites/' + x.domain, 'PUT', body); toast('已保存，约半分钟内对所有节点生效'); render(true);
 }); f.classList.add('stackf'); return f; };
-const banIp = (x, ip, key) => confirmBox(key === 'ip_deny' ? '拉黑这个 IP？' : '把这个 IP 加入白名单？', key === 'ip_deny' ? `${ip} 将不能访问 ${x.domain}。请先确认它不是你自己的网络。` : `${ip} 访问 ${x.domain} 时不再受黑名单、攻击拦截和限速影响。`, key === 'ip_deny' ? '拉黑' : '加入白名单',
+const banIp = (x, ip, key) => confirmBox(key === 'ip_deny' ? '拉黑这个 IP？' : '把这个 IP 加入白名单？', key === 'ip_deny' ? `${ip} 将不能访问 ${x.domain}。请先确认它不是你自己的网络。` : `${ip} 访问 ${x.domain} 时不再受黑名单、WAF 防火墙和限速影响。`, key === 'ip_deny' ? '拉黑' : '加入白名单',
   async () => { const now = (await api('overview?range=24h&domain=' + x.domain)).sites.find(i => i.domain === x.domain).options[key]; await api('sites/' + x.domain, 'PUT', { options: { [key]: [...now, ip] } }); toast('已保存，约半分钟内生效'); }, key === 'ip_deny');
 
 async function pageSite(d, x, tab) {
@@ -473,7 +476,8 @@ function siteHome(x, d) {
       h('div', { class: 'stack' }, planCard(x), card('DNS 与证书', '',
         h('div', { class: 'row' }, h('span', { class: 'muted' }, '当前解析到'), h('span', { class: 'mono right' }, x.dns_ips.join('、') || '—')),
         h('div', { class: 'row' }, h('span', { class: 'muted' }, '应指向'), h('span', { class: 'mono right' }, ips.join('、') || '—')),
-        h('div', { class: 'row' }, h('span', { class: 'muted' }, '证书到期'), h('span', {}, x.cert_expires ? cn(x.cert_expires, ymd) + '（自动续期）' : '等待申请'))),
+        h('div', { class: 'row' }, h('span', { class: 'muted' }, '证书到期'), h('span', {}, x.cert_expires ? cn(x.cert_expires, ymd) + (x.cert_own ? '（自己上传）' : '（自动续期）') : '等待申请')),
+        h('div', {}, h('a', { href: '#/certs/' + x.domain, class: 'small strong' }, '管理证书'))),
       card('源站检查', '', x.health.length ? x.health.map(checks) : h('p', { class: 'muted' }, '还没有结果')),
       card('域名管理', '',
         h('div', { class: 'row' }, h('span', {}, h('b', {}, '维护模式'), h('br'), h('span', { class: 'small muted' }, x.options.maint ? '访客现在看到的是维护页' : '让访客看到维护页，你自己照常访问')), h('button', { class: 'btn', onclick: () => { const go = on => api('sites/' + x.domain, 'PUT', { options: { maint: on } }).then(() => toast('约半分钟内生效')); x.options.maint ? go(false).then(() => render(true), e => toast(e.message, true)) : confirmBox('开启维护模式？', `除了你和白名单里的 IP，其他人打开 ${x.domain} 都会看到维护页，接口和 App 也会停用。`, '开启', () => go(true)); } }, x.options.maint ? '结束维护' : '开启')),
@@ -548,24 +552,75 @@ function siteCache(x, d) {
     field('访客浏览器里保存多久', select('browser_ttl', String(o.browser_ttl), TTL), '只用于已缓存的静态文件。设得越长，重复访问越快，但清除缓存管不到访客自己的浏览器'),
     toggle('ignore_query', o.ignore_query, '忽略网址参数', 'a.css?v=1 和 a.css?v=2 当成同一个文件。靠参数更新版本的网站（如 WordPress）不要开'))), card('清除或预热', '只处理指定内容，不影响其他缓存', clear)), h('div', { class: 'stack' }, dev, log))];
 }
+// ---------- the way of a request ----------
+const FLOW = [ // key, name, which records count, the card with its settings, what one domain does -> [state, words]
+  ['ban', '自动封禁', null, '', (o, f) => f.ban ? ['on', '开启'] : ['off', '关闭']],
+  ['allow', '白名单', null, 'IP 名单', o => o.ip_allow.length ? ['on', `${o.ip_allow.length} 条，直接放行`] : ['off', '没有设置']],
+  ['ip', 'IP 黑名单', ['ip'], 'IP 名单', o => o.ip_deny.length ? ['on', `${o.ip_deny.length} 条`] : ['off', '没有设置']],
+  ['country', '国家和地区', ['country'], '国家和地区', o => o.geo_mode === 'off' ? ['off', '不限制'] : ['on', `${o.geo_mode === 'deny' ? '不让' : '只让'} ${o.geo_list.length} 个${o.geo_act === 'check' ? '，要求验证' : ''}`]],
+  ['lists', '恶意 IP 名单', ['badip'], '恶意 IP 名单', (o, f) => { const m = Object.values(f.lists).filter(v => v !== 'off'); return o.lists && m.length ? ['on', m.includes('block') ? '开启' : '要求验证'] : ['off', '关闭']; }],
+  ['ua', '浏览器标识', ['ua'], '浏览器标识黑名单', o => o.ua_deny.length ? ['on', `${o.ua_deny.length} 条`] : ['off', '没有设置']],
+  ['hotlink', '防盗链', ['hotlink'], '防盗链', o => o.hotlink ? ['on', '开启'] : ['off', '关闭']],
+  ['login', '登录保护', ['xmlrpc'], 'WordPress 登录保护', o => o.xmlrpc_off || o.login_limit ? ['on', '开启'] : ['off', '关闭']],
+  ['waf', 'WAF 防火墙', ['waf-'], 'WAF 防火墙', o => ({ block: ['on', '拦截'], log: ['log', '只记录'], off: ['off', '关闭'] })[o.waf]],
+  ['maint', '维护模式', null, '', o => o.maint ? ['log', '维护中'] : ['off', '关闭']],
+  ['check', '浏览器验证', ['check'], '防刷', (o, f) => o.guard === 'strict' && f.guard ? ['on', '一直开启'] : o.geo_mode !== 'off' && o.geo_act === 'check' || o.lists && Object.values(f.lists).includes('check') ? ['on', '可疑访客'] : o.guard === 'auto' && f.guard ? ['on', '被刷时开启'] : ['off', '关闭']],
+  ['rule', '页面规则', ['rule'], '', o => { const n = o.rules.filter(r => r.action === 'block').length; return n ? ['on', `${n} 条禁止访问`] : ['off', '没有禁止访问']; }],
+  ['rate', '频率限制', ['rate'], '防刷', (o, f) => o.guard !== 'off' && f.guard || o.limits.length || o.rate_conn ? ['on', o.guard === 'strict' ? '严格' : '开启'] : ['off', '关闭']],
+];
+const flowLink = (k, x) => k === 'ban' ? '#/guard' : `#/site/${x.domain}/${k === 'maint' ? 'pages' : k === 'rule' ? 'rules' : 'security'}`;
+function jump(title) {
+  const at = [...document.querySelectorAll('.main form .card h2')].find(i => i.textContent === title)?.closest('.card');
+  if (!at) return;
+  at.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth', block: 'center' }); at.classList.remove('flash'); at.getBoundingClientRect(); at.classList.add('flash');
+}
+// one: the domain this page belongs to; without it all domains, or one that is picked here
+function flowCard(d, one) {
+  const box = h('div', { class: 'gates' }), sub = h('p', { class: 'small muted' }, ' ');
+  const pickOne = !one && h('select', { 'aria-label': '看哪个域名', onchange: e => { state.flow = e.target.value; load(); } }, h('option', { value: '' }, '全部域名'), d.sites.map(x => h('option', { value: x.domain, defaultSelected: x.domain === state.flow }, x.domain)));
+  const load = async () => {
+    const x = one || d.sites.find(i => i.domain === state.flow), sites = x ? [x] : d.sites;
+    let f; try { f = await api('flow' + (x ? '?domain=' + encodeURIComponent(x.domain) : '')); } catch (e) { sub.textContent = e.message; return; }
+    if (!one && (x?.domain || '') !== (state.flow || '')) return;
+    sub.textContent = `从上到下、从左到右依次检查，拦下的请求不会到达源站。数字是${x ? '' : '全部域名'}近 24 小时的，点一步可以查看和修改。`;
+    const cells = FLOW.map(([k, name, acts, title, look], i) => {
+      const got = Object.entries(f.acts).filter(([a]) => acts?.some(p => p.endsWith('-') ? a.startsWith(p) : a === p)), n = got.reduce((s, [, v]) => s + v.n, 0), seen = got.reduce((s, [, v]) => s + v.seen, 0);
+      const all = sites.map(s => [s, ...look(s.options, f)]), on = all.filter(a => a[1] !== 'off'), log = all.filter(a => a[1] === 'log').length;
+      const [kind, text] = x || k === 'ban' ? all[0]?.slice(1) || ['off', '—'] : !on.length ? ['off', '都没有开启'] : [on.length === log ? 'log' : 'on', k === 'waf' ? [on.length - log && `拦截 ${on.length - log}`, log && `只记录 ${log}`].filter(Boolean).join(' · ') : on.length === all.length ? '全部域名' : `${on.length} / ${all.length} 个域名`];
+      const what = k === 'ban' ? f.bans && `封了 ${num(f.bans)} 个 IP` : k === 'check' ? n && `验证 ${num(n)} 次` : [n && `拦了 ${num(n)} 次`, seen && `记录 ${num(seen)} 次`].filter(Boolean).join('，');
+      const go = () => {
+        if (k === 'ban') location.hash = '#/guard';
+        else if (one && !['maint', 'rule'].includes(k)) jump(title);
+        else if (x) { state.jump = ['maint', 'rule'].includes(k) ? '' : title; location.hash = flowLink(k, x); }
+        else { const box = dialog(name, h('p', { class: 'small muted' }, '每个域名分别设置，点域名去修改'), h('ul', { class: 'rank' }, all.map(([s, how, words]) => h('li', { class: 'row' }, h('a', { class: 'strong cut', href: flowLink(k, s), onclick: () => { state.jump = ['maint', 'rule'].includes(k) ? '' : title; box.close(); } }, s.domain), h('span', { class: 'small fdot ' + how }, words)))),
+          k === 'waf' && h('p', { class: 'small muted' }, '要一次改多个域名，可以用上面的“各域名”。'), k === 'lists' && h('p', { class: 'small muted' }, '用哪些名单，在上面的“恶意 IP 名单”里设置。')); }
+      };
+      return h('button', { type: 'button', class: 'fs ' + kind, onclick: go }, h('span', { class: 'no', 'aria-hidden': 'true' }, i + 1), h('b', {}, name), h('span', { class: 'small fdot ' + kind }, text), h('span', { class: 'small hit' + (n || k === 'ban' && f.bans ? ' some' : '') }, what || (kind === 'off' ? '' : '没有命中')));
+    });
+    box.replaceChildren(h('div', { class: 'fs end' }, icon('user'), h('b', {}, '访客'), h('span', { class: 'small muted' }, `${num(f.total)} 次请求`)), ...cells, h('div', { class: 'fs end' }, icon('ok'), h('b', {}, '放行'), h('span', { class: 'small muted' }, '缓存或源站返回')));
+  };
+  load();
+  return h('section', { class: 'card gatec' }, h('div', { class: 'row top gateh' }, h('div', {}, h('h2', {}, '请求要过哪些检查'), sub), pickOne), box);
+}
 async function siteSecurity(x) {
   const geo = (await api('lists')).country;
   const o = x.options, days = { 0: '关闭', 30: '30 天', 180: '180 天', 365: '1 年' };
   if (!(o.hsts_days in days)) days[o.hsts_days] = o.hsts_days + ' 天';
-  return [siteForm(x, card('防刷', '所有域名默认开启，不用设置。具体数字、总开关和流量上限在“防护规则”页面', field('模式', select('guard', o.guard, { auto: '自动（推荐）', strict: '一直严格', off: '关闭' }), '自动：平时只限制明显过快的 IP，被大量访问时自动变严格，平静一段时间后恢复。一直严格：限制更紧，访客第一次打开网页要先通过约 1 秒的浏览器验证，App 和接口调用可能受影响')), h('div', { class: 'grid g2' },
-    card('攻击拦截', '识别常见的漏洞扫描、SQL 注入和脚本注入。攻击类型和自定义规则在“防护规则”页面', field('模式', select('waf', o.waf, { off: '关闭', log: '只记录，不拦截', block: '拦截' }), '建议先只记录几天，在访问日志里确认没有误判，再改成拦截'), field('不检查的路径', area('waf_skip', o.waf_skip, '/wp-admin/*'), '一行一个，可用 * 表示任意内容')),
+  if (state.jump) { const to = state.jump; state.jump = ''; setTimeout(() => jump(to), 80); }
+  return [flowCard(null, x), siteForm(x, card('防刷', '所有域名默认开启，不用设置。具体数字、总开关和流量上限在“防护规则”页面', field('模式', select('guard', o.guard, { auto: '自动（推荐）', strict: '一直严格', off: '关闭' }), '自动：平时只限制明显过快的 IP，被大量访问时自动变严格，平静一段时间后恢复。一直严格：限制更紧，访客第一次打开网页要先通过约 1 秒的浏览器验证，App 和接口调用可能受影响')), h('div', { class: 'grid g2' },
+    card('WAF 防火墙', '识别常见的漏洞扫描、SQL 注入和脚本注入。攻击类型和自定义规则在“防护规则”页面', field('模式', select('waf', o.waf, { off: '关闭', log: '只记录，不拦截', block: '拦截' }), '建议先只记录几天，在访问日志里确认没有误判，再改成拦截'), field('不检查的路径', area('waf_skip', o.waf_skip, '/wp-admin/*'), '一行一个，可用 * 表示任意内容')),
     card('WordPress 登录保护', '防止程序反复猜后台密码。不是 WordPress 网站不用设置', toggle('xmlrpc_off', o.xmlrpc_off, '关闭 xmlrpc.php', '猜密码最常用的入口。用 WordPress 手机 App 或 Jetpack 插件的不要关'), field('每个 IP 每分钟最多登录', select('login_limit', String(o.login_limit), o.login_limit in LOGIN ? LOGIN : { ...LOGIN, [o.login_limit]: o.login_limit + ' 次' }), '只计算在 wp-login.php 提交密码的次数，超过返回 429。白名单里的 IP 不受限制')),
     card('国家和地区', '按 IP 判断访客在哪里', field('规则', select('geo_mode', o.geo_mode, { off: '不限制', deny: '不让这些国家和地区访问', only: '只让这些国家和地区访问' })), h('div', { class: 'fd' }, '国家和地区', countryPick('geo_list', o.geo_list, geo.codes)), field('怎么处理', select('geo_act', o.geo_act, { block: '直接拦截', check: '先通过浏览器验证' }), '验证对正常浏览器几乎没有影响，对程序有效。App 和接口不验证'),
       !geo.codes.length && h('p', { class: 'small badt' }, '国家数据还没有下载好，下载后规则才会生效。'), h('p', { class: 'small muted' }, '你自己的 IP 和白名单不受限制。IPv6 和查不到的 IP 会放行。搜索引擎多数从美国访问，限制美国会影响 Google 和 Bing 收录。用 VPN 可以绕过，云服务器的 IP 有时判断不准。')),
     card('恶意 IP 名单', '公开的攻击 IP 名单，每天自动更新', toggle('lists', o.lists, '在这个域名上使用', '误伤了访客可以在这里关闭，或把对方加入白名单'), h('p', { class: 'small muted' }, '用哪些名单、拦截还是验证，在“防护规则 → 恶意 IP 名单”里设置。')),
-    card('IP 名单', '白名单优先，且不受攻击拦截和限速影响', field('黑名单', area('ip_deny', o.ip_deny, '1.2.3.4\n1.2.3.0/24\n1.2.3.4-1.2.3.9'), '一行一个，支持单个 IP、网段和范围'), field('白名单', area('ip_allow', o.ip_allow, '你自己的固定 IP'))),
+    card('IP 名单', '白名单优先，且不受WAF 防火墙和限速影响', field('黑名单', area('ip_deny', o.ip_deny, '1.2.3.4\n1.2.3.0/24\n1.2.3.4-1.2.3.9'), '一行一个，支持单个 IP、网段和范围'), field('白名单', area('ip_allow', o.ip_allow, '你自己的固定 IP'))),
     card('防盗链', '不让其他网站直接引用你的图片和文件', toggle('hotlink', o.hotlink, '开启防盗链', '本站和下面的域名可以引用'), field('允许引用的域名', area('hotlink_allow', o.hotlink_allow, 'example.com'), '自动包含子域名'), toggle('hotlink_empty', o.hotlink_empty, '允许没有来源的请求', '直接打开图片、部分 App 不带来源，建议保持开启')),
     card('浏览器标识黑名单', '拦截指定的爬虫或工具', field('包含以下文字就拦截', area('ua_deny', o.ua_deny, 'SemrushBot\nAhrefsBot'), '一行一个，不分大小写，至少 3 个字符'))),
     card('限速', '同一个 IP 超过次数就返回 429。静态文件和白名单不计。网页应用一个页面会发很多请求，不要设得太低', rowsEdit('limits', o.limits, 5, '添加限速', r => [cell('path', '路径，如 /wp-login.php', { value: r.path || '', required: true }), cell('n', '次数', { value: r.n || '', type: 'number', min: 1, max: 10000, required: true }), pick('per', '单位', r.per || 'm', { m: '次 / 分钟', s: '次 / 秒' })])),
     card('下载限速', '防止少数人占满带宽。白名单里的 IP 不受限制', h('div', { class: 'two' }, field('每个下载最快', select('rate_kb', String(o.rate_kb), o.rate_kb in RATE ? RATE : { ...RATE, [o.rate_kb]: o.rate_kb + ' KB/秒' })), field('前多少 MB 不限速', h('input', { name: 'rate_after', type: 'number', min: 0, max: 1024, required: true, value: o.rate_after }), '让网页和图片保持最快')),
       field('每个 IP 最多同时下载几个', h('input', { name: 'rate_conn', type: 'number', min: 0, max: 100, required: true, value: o.rate_conn }), '0 表示不限。只计算视频、压缩包等大文件，超过返回 429。多线程下载工具会用掉多个'),
       h('p', { class: 'small muted' }, '一个 IP 的总速度 = 每个下载的速度 × 同时下载的数量，两项一起设才能真正限住。视频网站请设得比视频码率高。开启后会自动打开响应缓冲，需要实时推送的应用不要用。')),
-    card('HTTPS 与响应头', '', h('div', { class: 'tags' }, ['始终跳转 HTTPS', 'TLS 1.2 和 1.3', 'HTTP/2', '证书自动续期'].map(t => tag('good', 'ok', t))),
+    card('HTTPS 与响应头', '', h('div', { class: 'tags' }, ['始终跳转 HTTPS', 'TLS 1.2 和 1.3', 'HTTP/2', !x.cert_own && '证书自动续期'].filter(Boolean).map(t => tag('good', 'ok', t))),
       field('强制浏览器只用 HTTPS（HSTS）', select('hsts_days', String(o.hsts_days), days), '开启后浏览器会记住这么多天，期间无法退回 HTTP，请确认长期使用 HTTPS 再开'), toggle('upgrade_insecure', o.upgrade_insecure, '自动升级网页里的 HTTP 链接', '解决“部分内容不安全”的提示'), toggle('sec_headers', o.sec_headers, '添加安全响应头', '禁止别的网站用框架嵌入本站，并禁止浏览器猜测文件类型'), toggle('hide_origin', o.hide_origin, '隐藏源站程序信息', '去掉 X-Powered-By 等会暴露程序版本的响应头')))];
 }
 function siteRules(x) {
@@ -724,7 +779,7 @@ function banBox() {
 }
 // ---------- rules ----------
 // Names, ranges and defaults come from the server (cdn_common.TUNE); nothing about a single number is written here.
-const GTABS = { '': '概览', limits: '防刷与封禁', waf: '攻击拦截', lists: '恶意 IP 名单', sites: '各域名', plan: '节点分配', switch: '故障切换' };
+const GTABS = { '': '概览', limits: '防刷与封禁', waf: 'WAF 防火墙', lists: '恶意 IP 名单', sites: '各域名', plan: '节点分配', switch: '故障切换' };
 const guardTabs = arg => h('nav', { class: 'tabs', 'aria-label': '防护规则' }, Object.entries(GTABS).map(([k, name]) => h('a', { href: '#/guard' + (k && '/' + k), 'aria-current': k === arg ? 'page' : null }, name)));
 const ruleInput = (g, r, v) => r.unit === '开关' ? h('input', { type: 'checkbox', name: `${g}.${r.k}`, checked: !!v })
   : h('input', { name: `${g}.${r.k}`, type: 'number', min: r.low, max: r.high, step: 1, required: true, value: v, inputMode: 'numeric' });
@@ -769,16 +824,16 @@ function guardLimits(r) {
 }
 // chinese in an address is kept percent-encoded; shown readable again
 const readable = t => t.replace(/(%[89A-F][0-9A-F])+/gi, x => { try { return decodeURIComponent(x); } catch { return x; } });
-function guardWaf(r) {
+function guardWaf(r, d) {
   const w = r.waf, scan = h('textarea', { name: 'scan', rows: 8, defaultValue: (w.scan || r.scanners).join('\n'), spellcheck: false });
   const f = form([card('攻击类型', '关掉的类型在所有域名上都不再检查。每个域名是拦截、只记录还是关闭，在“各域名”里设置', r.classes.map(k => toggle('c.' + k.id, !w.off.includes(k.id), k.name, k.hint))),
     card('自定义拦截规则', '网址或浏览器标识里包含这段文字就算命中，不分大小写，可用最多 3 个 * 表示任意内容。请不要写正常访客会用到的内容',
       rowsEdit('own', w.own.map(x => ({ ...x, text: readable(x.text) })), 50, '添加规则', x => [pick('where', '检查哪里', x.where || 'url', { url: '网址', ua: '浏览器标识' }), cell('text', '包含的文字，如 /xmlrpc.php', { value: x.text || '', required: true, maxLength: 200 }), pick('deny', '处理方式', x.deny ? 1 : 0, { 1: '直接拦截', 0: '跟随域名设置' })]),
-      h('p', { class: 'small muted' }, '直接拦截：所有域名都拦，攻击拦截设为“关闭”的域名除外。反复命中的 IP 会按“扫描漏洞”自动封禁。')),
+      h('p', { class: 'small muted' }, '直接拦截：所有域名都拦，WAF 防火墙设为“关闭”的域名除外。反复命中的 IP 会按“扫描漏洞”自动封禁。')),
     card('扫描工具名单', '', field('浏览器标识包含以下文字就算扫描工具', scan, '一行一个，不分大小写，至少 3 个字符。清空表示不检查'), h('div', {}, h('button', { class: 'link', type: 'button', onclick: () => { scan.value = r.scanners.join('\n'); f.dispatchEvent(new Event('input')); toast('已填好，点“保存”后生效'); } }, '恢复默认名单')))], '保存', async v => {
     await api('rules', 'PUT', { waf: { off: r.classes.filter(k => !v['c.' + k.id]).map(k => k.id), own: v.own, scan: v.scan.split('\n').map(x => x.trim()).filter(Boolean) } }); f.classList.remove('dirty'); toast('已保存，约半分钟内对所有节点生效'); render(true); });
   f.classList.add('stackf'); f.addEventListener('input', () => f.classList.add('dirty'));
-  return [f];
+  return [flowCard(d), f];
 }
 const LMODE = { block: '拦截', check: '要求验证', off: '关闭' };
 async function guardLists(_, d) {
@@ -795,10 +850,10 @@ async function guardLists(_, d) {
 const GMODE = { auto: '自动（推荐）', strict: '一直严格', off: '关闭' }, WMODE = { block: '拦截', log: '只记录', off: '关闭' };
 function guardSites(d) {
   if (!d.sites.length) return [h('section', { class: 'card empty' }, h('b', {}, '还没有域名'), h('a', { href: '#/sites', class: 'strong' }, '去添加'))];
-  const one = (x, k, options) => h('select', { name: x.domain + '|' + k, 'aria-label': `${x.domain} ${k === 'guard' ? '防刷' : '攻击拦截'}` }, Object.entries(options).map(([v, name]) => h('option', { value: v, defaultSelected: v === x.options[k] }, name)));
-  const f = form([h('section', { class: 'card flush' }, h('div', { class: 'scroll' }, cards(h('table', { class: 'modes' }, h('thead', {}, h('tr', {}, ['域名', '防刷', '攻击拦截', '其他限制', ''].map(t => h('th', {}, t)))), h('tbody', {}, d.sites.map(x => { const o = x.options, more = [o.maint && '维护中', o.geo_mode !== 'off' && '国家和地区', !o.lists && '不用恶意名单', o.rate_kb > 0 && '下载限速', o.ip_deny.length && `黑名单 ${o.ip_deny.length}`, o.ip_allow.length && `白名单 ${o.ip_allow.length}`, o.limits.length && `限速 ${o.limits.length}`, o.ua_deny.length && `标识 ${o.ua_deny.length}`, o.hotlink && '防盗链'].filter(Boolean);
+  const one = (x, k, options) => h('select', { name: x.domain + '|' + k, 'aria-label': `${x.domain} ${k === 'guard' ? '防刷' : 'WAF 防火墙'}` }, Object.entries(options).map(([v, name]) => h('option', { value: v, defaultSelected: v === x.options[k] }, name)));
+  const f = form([h('section', { class: 'card flush' }, h('div', { class: 'scroll' }, cards(h('table', { class: 'modes' }, h('thead', {}, h('tr', {}, ['域名', '防刷', 'WAF 防火墙', '其他限制', ''].map(t => h('th', {}, t)))), h('tbody', {}, d.sites.map(x => { const o = x.options, more = [o.maint && '维护中', o.geo_mode !== 'off' && '国家和地区', !o.lists && '不用恶意名单', o.rate_kb > 0 && '下载限速', o.ip_deny.length && `黑名单 ${o.ip_deny.length}`, o.ip_allow.length && `白名单 ${o.ip_allow.length}`, o.limits.length && `限速 ${o.limits.length}`, o.ua_deny.length && `标识 ${o.ua_deny.length}`, o.hotlink && '防盗链'].filter(Boolean);
     return h('tr', {}, h('td', { class: 'strong' }, x.domain), h('td', {}, one(x, 'guard', GMODE)), h('td', {}, one(x, 'waf', WMODE)), h('td', { class: 'muted' }, more.join('、') || '无'), h('td', { class: 'n' }, h('a', { class: 'strong', href: `#/site/${x.domain}/security` }, '详细设置'))); })))))),
-    card('怎么选', '', h('ol', { class: 'rules' }, [['防刷 · 自动', '平时用宽松的限制，被大量访问时自动变严格，平静后恢复。'], ['防刷 · 一直严格', '访客第一次打开网页要先通过浏览器验证，App 和接口调用可能受影响。'], ['攻击拦截 · 只记录', '不影响访客。先看几天访问日志，确认没有误判再改成拦截。']].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b)))))], '保存', async v => {
+    card('怎么选', '', h('ol', { class: 'rules' }, [['防刷 · 自动', '平时用宽松的限制，被大量访问时自动变严格，平静后恢复。'], ['防刷 · 一直严格', '访客第一次打开网页要先通过浏览器验证，App 和接口调用可能受影响。'], ['WAF 防火墙 · 只记录', '不影响访客。先看几天访问日志，确认没有误判再改成拦截。']].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b)))))], '保存', async v => {
     const todo = d.sites.map(x => [x.domain, Object.fromEntries(['guard', 'waf'].filter(k => v[x.domain + '|' + k] !== x.options[k]).map(k => [k, v[x.domain + '|' + k]]))]).filter(([, o]) => Object.keys(o).length);
     for (const [name, options] of todo) await api('sites/' + name, 'PUT', { options });
     f.classList.remove('dirty'); toast(todo.length ? `已保存 ${todo.length} 个域名，约半分钟内生效` : '没有改动'); render(true); });
@@ -917,10 +972,10 @@ function pageHelp(d) {
       step(5, '想退回原来的样子', p('在 Cloudflare 把这条记录改回之前记下的内容，几分钟后就不再经过节点。确认网站正常后，再到面板停用或删除域名。顺序反过来会让网站打不开。')),
       h('section', { class: 'card' }, h('h2', {}, '常见问题'), h('div', { class: 'faq' }, [
         ['一直显示“DNS 未指向节点”', '检查名称有没有填错、代理状态是不是灰色云。改完最多要等 5 分钟，DNS 服务商的缓存过期后面板才能看到。'],
-        ['证书一直没有签发', '确认域名没有 AAAA 记录，并且所有 A 记录都指向节点。如果设置过 CAA 记录，需要允许 letsencrypt.org。'],
+        ['证书一直没有签发', '确认域名没有 AAAA 记录，并且所有 A 记录都指向节点。如果设置过 CAA 记录，需要允许 letsencrypt.org。失败原因写在“证书”页面，改好后可以在那里点“立即申请”。'],
         ['打开网站显示 502 或 504', '节点连不上源站。检查源站地址和端口，并在源站的防火墙放行右边的节点 IP。'],
         ['源站看到的访客 IP 都是节点', '让源站信任右边的节点 IP，再读取 X-Forwarded-For 或 X-Real-IP。登录保护、限速和统计才会准确。'],
-        ['能不能一次添加所有子域名', '不能。泛域名（*.example.com）需要用 TXT 验证才能签发证书，面板没有做这个功能。请把要加速的子域名逐个添加。'],
+        ['能不能一次添加所有子域名', '不能。泛域名（*.example.com）需要用 TXT 验证才能签发证书，面板没有做这个功能。请把要加速的子域名逐个添加。如果你已经有泛域名证书，可以在“证书”页面给每个子域名上传。'],
         ['以后增加了机器', '在“自建节点”添加后，回到域名页面看“应指向”有没有变化。源站防火墙和信任名单里也要加上新 IP。'],
       ].map(([a, b]) => h('details', {}, h('summary', {}, a), h('p', {}, b)))))),
     h('div', { class: 'stack side2' }, dnsHelper(d), card('源站要放行的节点 IP', '源站的防火墙和信任名单里填这些', ips.length ? h('div', { class: 'mono wrap' }, ips.map(ip => h('div', {}, ip))) : h('p', { class: 'muted' }, '还没有接入的节点'),
@@ -1037,9 +1092,67 @@ function updateCard() {
   return box;
 }
 
+// ---------- certificates ----------
+// time to worry: an uploaded one has to be replaced by hand, an automatic one should have been renewed long before
+const certLate = (own, start, end, t) => end - t < (own ? 30 * 86400 : Math.min(14 * 86400, start ? (end - start) / 5 : 14 * 86400));
+function certState(r, t) {
+  const days = Math.floor((r.expires - t) / 86400);
+  if (!r.enabled) return ['', 'x', '已停用'];
+  if (r.ask?.state === 'wait') return ['warn', 'wait', { test: '正在测试', renew: '正在续期', auto: '正在换回自动' }[r.ask.kind]];
+  if (!r.expires) return r.error ? ['bad', 'x', '申请失败'] : r.dns === 'ok' ? ['warn', 'wait', '正在申请'] : r.dns === 'unknown' ? ['', 'wait', '检查中'] : ['warn', 'wait', '等 DNS 指向节点'];
+  if (days < 0) return ['bad', 'warn', '已过期'];
+  if (r.own) return certLate(1, r.start, r.expires, t) ? [days > 7 ? 'warn' : 'bad', 'warn', '请换新证书'] : ['good', 'ok', '正常'];
+  if (r.error) return ['bad', 'warn', '续期失败'];
+  if (r.due) return ['warn', 'warn', r.dns === 'ok' ? '正在续期' : '无法自动续期'];
+  return ['good', 'ok', '正常'];
+}
+const certNodes = r => { const ok = r.nodes.filter(n => n.state === 'ok').length, all = r.nodes.length; return !all || !r.expires ? '—' : ok === all ? all > 1 ? `${all} 台一致` : '已安装' : `${ok} / ${all} 台已更新`; };
+function certUpload(r) {
+  const full = h('textarea', { name: 'fullchain', rows: 6, class: 'mono', required: true, spellcheck: false, placeholder: '-----BEGIN CERTIFICATE-----\n…' }), key = h('textarea', { name: 'privkey', rows: 5, class: 'mono', required: true, spellcheck: false, autocomplete: 'off', placeholder: '-----BEGIN PRIVATE KEY-----\n…' });
+  const more = h('div', { hidden: true, class: 'note' }), yes = h('input', { type: 'checkbox' }); let seen = '';
+  const file = h('input', { type: 'file', multiple: true, accept: '.pem,.crt,.cer,.key,.txt', 'aria-label': '选择证书和私钥文件', onchange: async e => {
+    for (const x of e.target.files) { if (x.size > 60000) { toast(`${x.name} 太大，不像证书`, true); continue; } const text = await x.text(), has = k => text.includes(k); if (has('PRIVATE KEY-----')) key.value = (text.match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?-----END [A-Z ]*PRIVATE KEY-----/) || [text])[0]; if (has('BEGIN CERTIFICATE') || has('BEGIN TRUSTED')) full.value = text.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?-----END [A-Z ]*PRIVATE KEY-----\s*/g, ''); if (!has('-----BEGIN ')) toast(`${x.name} 不是文本格式的证书，请先转成 PEM`, true); }
+    e.target.value = ''; } });
+  const d = dialog(`给 ${r.domain} 上传证书`, h('p', { class: 'small muted lead2' }, '上传后所有节点改用这张证书。它不会自动续期，到期前要自己换。私钥只保存在你的面板和节点上，不会再显示出来。'), form([field('选择文件（也可以直接粘贴到下面）', file), field('证书', full, '通常叫 fullchain.pem，要包含中间证书'), field('私钥', key, '通常叫 privkey.pem 或 .key'), more], '上传', async v => {
+    const body = { fullchain: v.fullchain, privkey: v.privkey }, mark = v.fullchain + v.privkey;
+    if (!(yes.checked && seen === mark)) {
+      const got = await api(`certs/${r.domain}/check`, 'POST', body);
+      if (!got.trusted) { seen = mark; yes.checked = false; more.hidden = false; more.replaceChildren(icon('warn'), h('span', {}, got.why + '。', h('label', { class: 'pickall' }, yes, '仍然使用'))); throw new Error('请看上面的提示。确定要用就勾选后再点“上传”'); }
+    }
+    await api('certs/' + r.domain, 'PUT', { ...body, anyway: yes.checked }); d.close(); toast('已上传，约一分钟内到达全部节点'); render(true);
+  }));
+}
+function certDialog(r, g) {
+  const line = (k, ...v) => h('div', { class: 'row' }, h('span', { class: 'muted' }, k), h('span', { class: 'right' }, ...v)), st = certState(r, g.now), wait = r.ask?.state === 'wait';
+  const ask = (kind, text) => api(`certs/${r.domain}/${kind}`, 'POST').then(() => { d.close(); toast(text || '已交给节点，约一分钟内有结果'); render(true); }), run = kind => e => { const b = e.currentTarget; b.disabled = true; ask(kind).catch(x => { b.disabled = false; toast(x.message, true); }); };
+  const can = !g.blocked && !wait && r.enabled;
+  const d = dialog(r.domain, h('div', { class: 'tags' }, tag(...st), tag('', r.own ? 'user' : 'sync', r.own ? '自己上传' : '自动证书')),
+    r.error && h('div', { class: 'note bad' }, icon('warn'), h('span', {}, r.error)), r.why && h('div', { class: 'note' }, icon('warn'), h('span', {}, r.why + '。')),
+    !r.own && r.enabled && ['other', 'none'].includes(r.dns) && h('div', { class: 'note' }, icon('warn'), h('span', {}, r.dns === 'none' ? '查不到这个域名的 DNS 记录。' : '这个域名没有只指向你的节点，或者开着 Cloudflare 小黄云。', '面板不会替它申请证书，免得白白用掉次数。')),
+    h('div', { class: 'body' }, line('签发机构', r.issuer || '—'), line('签发时间', r.start ? cn(r.start, ymd) : '—'), line('到期时间', r.expires ? `${cn(r.expires, ymd)}（剩 ${Math.max(0, Math.floor((r.expires - g.now) / 86400))} 天）` : '—'), r.names.length > 0 && line('包含的域名', r.names.slice(0, 6).join('、') + (r.names.length > 6 ? ` 等 ${r.names.length} 个` : '')),
+      r.nodes.map(n => line(n.name, h('span', { class: 'small fdot ' + (n.state === 'ok' ? 'on' : n.state === 'old' ? 'log' : 'off') }, (n.state === 'ok' ? '正在使用' : n.state === 'old' ? '还在用旧证书' : '还没有证书') + (n.online ? '' : '，节点离线')))),
+      r.ask && line(`上次${r.ask.name}`, wait ? '等待节点返回结果…' : h('span', { class: r.ask.state === 'ok' ? 'goodt' : 'badt' }, `${r.ask.message}（${ago(r.ask.done || r.ask.ts, g.now)}）`))),
+    g.blocked && h('p', { class: 'small badt' }, g.blocked + '。'),
+    h('div', { class: 'actions wrapb' }, !r.own && h('button', { class: 'btn', disabled: !can, onclick: run('test') }, '测试续期'), !r.own && h('button', { class: 'btn', disabled: !can, onclick: () => { d.close(); r.expires ? confirmBox('现在就续期？', '平时不用手动续期，到期前会自动换新。Let’s Encrypt 每周只给同一个域名签发 5 张证书，请不要反复续期。', '续期', () => ask('renew'), false) : ask('renew').catch(e => toast(e.message, true)); } }, r.expires ? '立即续期' : '立即申请'),
+      r.own && h('button', { class: 'btn', disabled: !can, onclick: () => { d.close(); confirmBox('换回自动证书？', '先申请好自动证书再替换，网站不会中断。你上传的证书会从面板和节点上删除。', '换回', () => ask('auto'), false); } }, '换回自动证书'), h('button', { class: 'btn' + (r.own ? ' pri' : ''), disabled: !!g.blocked, onclick: () => { d.close(); certUpload(r); } }, r.own ? '更换证书' : '上传自己的证书')));
+}
+async function pageCerts(arg) {
+  const g = await api('certs'), rows = g.rows, live = rows.filter(r => r.enabled), bad = live.filter(r => ['bad', 'warn'].includes(certState(r, g.now)[0]) && r.ask?.state !== 'wait'), first = live.filter(r => r.expires).sort((a, b) => a.expires - b.expires)[0], busyNow = rows.some(r => r.ask?.state === 'wait');
+  clearTimeout(state.soon);
+  if (busyNow) state.soon = setTimeout(() => route().page === 'certs' && !document.querySelector('dialog') && render(true, true), 5000);
+  const open = arg && rows.find(r => r.domain === arg);
+  if (open && state.opened !== arg) { state.opened = arg; setTimeout(() => certDialog(open, g), 60); } else if (!arg) state.opened = '';
+  const all = h('button', { class: 'btn', disabled: !!g.blocked || busyNow || !live.some(r => !r.own && r.dns === 'ok'), onclick: e => { const b = e.currentTarget; b.disabled = true; api('certs/test', 'POST').then(r => { toast(`正在测试 ${r.count} 个域名，每个约半分钟`); render(true); }, x => { b.disabled = false; toast(x.message, true); }); } }, icon('sync'), '测试全部续期');
+  return [head('证书', '每个域名的 HTTPS 证书。自动申请、自动续期，也可以上传自己的', all), g.blocked && rows.length > 0 && h('div', { class: 'note' }, icon('warn'), h('span', {}, g.blocked + '，之后才能在这里操作。', h('a', { href: '#/nodes', class: 'strong' }, '去看节点'))),
+    rows.length ? h('div', { class: 'stack' }, h('div', { class: 'grid g3s' }, stat('正常', 'cert', String(live.length - bad.length), `共 ${live.length} 个域名`, 'green'), stat('需要处理', 'warn', String(bad.length), bad.length ? bad.slice(0, 2).map(r => r.domain).join('、') + (bad.length > 2 ? ' 等' : '') : '没有问题'), stat('最近到期', 'wait', first ? `${Math.max(0, Math.floor((first.expires - g.now) / 86400))} 天` : '—', first ? first.domain : '还没有证书', 'violet')),
+      h('section', { class: 'card flush' }, h('div', { class: 'scroll' }, cards(h('table', { class: 'certs' }, h('thead', {}, h('tr', {}, ['域名', '状态', '来源', '到期', '节点', ''].map(t => h('th', {}, t)))), h('tbody', {}, rows.map(r => h('tr', {}, h('td', { class: 'strong' }, r.domain), h('td', {}, tag(...certState(r, g.now))), h('td', {}, r.own ? '自己上传' : '自动', r.issuer && h('span', { class: 'small muted' }, r.issuer)), h('td', {}, r.expires ? cn(r.expires, ymd) : '—', r.expires > 0 && h('span', { class: 'small muted' }, `剩 ${Math.max(0, Math.floor((r.expires - g.now) / 86400))} 天`)), h('td', { class: r.expires && r.nodes.some(n => n.state !== 'ok') ? 'warnt' : 'muted' }, certNodes(r)), h('td', { class: 'n' }, h('button', { class: 'link', type: 'button', 'aria-label': `管理 ${r.domain} 的证书`, onclick: () => certDialog(r, g) }, '管理'))))))))),
+      card('证书是怎么管理的', '', h('ol', { class: 'rules' }, [['申请', `域名指向节点后，主节点${g.primary ? `（${g.primary}）` : ''}自动向 Let’s Encrypt 申请，再发给其他节点。`], ['续期', '到期前自动换新。如果节点自带的续期没有成功，面板会让它再试，并在这里写明原因。'], ['测试续期', '走一遍完整的验证流程，但不换证书，也不占用申请次数。换过 DNS 或防火墙后可以测一次。'], ['自己上传', '适合买来的证书和 Cloudflare 源证书。不会自动续期，到期前 30 天开始提醒。']].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b))))))
+      : h('section', { class: 'card empty' }, h('span', { class: 'tile big' }, icon('cert')), h('b', {}, '还没有域名'), h('a', { href: '#/sites', class: 'strong' }, '去添加'))];
+}
+
 // ---------- shell ----------
 const state = { folds: new Set(), find: {}, at: 0, view: '', sr: '24h', log: { minutes: '60' }, range: '24h', metric: 'bytes', table: false, data: null, key: '' };
-const NAV = [['home', 'grid', '总览'], ['sites', 'globe', '我的域名'], ['nodes', 'server', '自建节点'], ['guard', 'shield', '防护规则'], ['help', 'book', '使用教程'], ['events', 'list', '操作记录'], ['account', 'lock', '账户安全']];
+const NAV = [['home', 'grid', '总览'], ['sites', 'globe', '我的域名'], ['nodes', 'server', '自建节点'], ['certs', 'cert', '证书'], ['guard', 'shield', '防护规则'], ['help', 'book', '使用教程'], ['events', 'list', '操作记录'], ['account', 'lock', '账户安全']];
 let seq = 0;
 function route() { const [, page = 'home', arg, tab = ''] = location.hash.split('/'); return { page: page || 'home', arg: arg && decodeURIComponent(arg), tab }; }
 function shell(page) {
@@ -1074,6 +1187,7 @@ async function render(refetch, silent) {
     let out;
     if (page === 'events') out = await pageEvents();
     else if (page === 'account') out = pageAccount();
+    else if (page === 'certs') out = await pageCerts(arg);
     else {
       if (refetch || !state.data || state.key !== key) {
         const data = await api(`overview?range=${state.range}` + (page === 'site' ? '&domain=' + encodeURIComponent(arg) : ''));

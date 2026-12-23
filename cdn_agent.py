@@ -2,6 +2,7 @@
 """Node agent: pulls the desired configuration from the panel, applies it to
 nginx (with rollback), and reports health and traffic. Runs as root."""
 import ast
+import calendar
 import glob
 import gzip
 import hashlib
@@ -627,16 +628,39 @@ class Jobs(threading.Thread):
 
 
 # ---------- certificates ----------
-def cert_info(domain):
-    text = read(f"{CERTS}/{domain}/fullchain.pem")
-    if not text or not read(f"{CERTS}/{domain}/privkey.pem"):
+INFO = {}  # what openssl said about the files read before
+
+
+def read_cert(path):
+    """-> {fp, start, expires, issuer} of a certificate file"""
+    text = read(path)
+    if not text:
         return None
-    code, out = run(["openssl", "x509", "-noout", "-enddate", "-in", f"{CERTS}/{domain}/fullchain.pem"])
-    try:
-        expires = int(ssl.cert_time_to_seconds(out.split("=", 1)[1].strip())) if code == 0 else 0
-    except (IndexError, ValueError):
-        expires = 0
-    return {"fp": hashlib.sha256(text.encode()).hexdigest(), "expires": expires}
+    fp = hashlib.sha256(text.encode()).hexdigest()
+    if fp not in INFO:
+        code, out = run(["openssl", "x509", "-noout", "-startdate", "-enddate", "-issuer", "-nameopt", "RFC2253,-esc_msb,utf8", "-in", path])
+        said = dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if code == 0 else {}
+        info = {"fp": fp, "start": 0, "expires": 0, "issuer": ""}
+        try:
+            info["expires"] = int(ssl.cert_time_to_seconds(said["notAfter"].strip()))
+            info["start"] = int(ssl.cert_time_to_seconds(said["notBefore"].strip()))
+        except (KeyError, ValueError):
+            return info
+        parts = dict(re.findall(r"(?:^|,)\s*(O|CN)=((?:\\.|[^\\,])*)", said.get("issuer", "")))
+        info["issuer"] = re.sub(r"\\(.)", r"\1", " ".join(parts[k] for k in ("O", "CN") if k in parts))[:80]
+        if len(INFO) > 500:
+            INFO.clear()
+        INFO[fp] = info
+    return dict(INFO[fp])
+
+
+def cert_info(domain):
+    return read_cert(f"{CERTS}/{domain}/fullchain.pem") if read(f"{CERTS}/{domain}/privkey.pem") else None
+
+
+def cert_due(info):
+    """No usable certificate, or so close to its end that certbot should have replaced it by now."""
+    return not info or info["expires"] - c.renew_before(info["start"], info["expires"]) < time.time()
 
 
 def store_cert(domain, full, key):
@@ -660,33 +684,131 @@ def store_cert(domain, full, key):
     return True
 
 
+def beijing(ts):
+    return time.strftime("%m-%d %H:%M", time.gmtime(ts + 28800))
+
+
+# what certbot or Let's Encrypt said -> what it means, first match wins
+CERT_TROUBLE = [(re.compile(rx, re.I | re.S), why) for rx, why in (
+    (r"another instance of certbot", "节点上的 certbot 正在忙"),
+    (r"timed out after \d+ seconds", "certbot 运行太久，已停止"),
+    (r"no such file or directory: '?certbot", "节点上没有安装 certbot"),
+    (r"no space left on device", "节点的硬盘满了"),
+    (r"too many certificates|exact set of (domains|identifiers)", "这个域名最近申请的证书太多，Let's Encrypt 暂时不再签发"),
+    (r"too many failed authorizations", "最近失败的次数太多，Let's Encrypt 要求等一等"),
+    (r"ratelimited|rate limit|too many (new|requests|registrations|currently)", "申请得太频繁，Let's Encrypt 要求等一等"),
+    (r"error:caa|type:\s*caa|caa record", "域名的 CAA 记录不允许 Let's Encrypt 签发证书"),
+    (r"no valid (a|aaaa|ip) |nxdomain|servfail|type:\s*dns|dns problem", "查不到域名的 DNS 记录，或者 DNS 服务商没有正常回答"),
+    (r"rejectedidentifier|forbidden by policy", "Let's Encrypt 不给这个域名签发证书"),
+    (r"type:\s*connection|timeout during connect|connection refused|connection reset", "Let's Encrypt 连不上域名的 80 端口，请检查节点的防火墙和域名的 AAAA 记录"),
+    (r"type:\s*unauthorized|invalid response from", "验证请求没有到达节点。请检查域名是否只解析到节点、有没有多余的 AAAA 记录、Cloudflare 是不是“仅 DNS”"),
+    (r"max retries exceeded|failed to establish a new connection|name or service not known|temporary failure in name resolution|network is unreachable|service busy|internal server error", "节点连不上 Let's Encrypt，或者对方正在维护"),
+)]
+
+
+def cert_reason(out):
+    why = next((why for rx, why in CERT_TROUBLE if rx.search(out)), "certbot 没有成功")
+    detail = re.search(r"Detail:\s*(.+)", out)
+    if detail:
+        return f"{why}（{detail[1].strip()[:140]}）"
+    if why == "certbot 没有成功":
+        lines = [x.strip() for x in out.splitlines() if x.strip() and not re.match(r"Saving debug log|Ask for help|- - -|See the logfile", x.strip())]
+        return why + (f"（{lines[-1][:140]}）" if lines else "")
+    return why
+
+
 class Issuer:
-    """Primary node only: obtains certificates with the certbot already on the machine."""
+    """Primary node only: certificates come from the certbot already on the machine.
+
+    certbot's own timer renews them. This is the safety net for when it does not, and does what the panel asks for by hand.
+    Only one certbot can run at a time, so everything goes through one queue."""
+    WAIT = (1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600)
+
     def __init__(self):
-        self.busy, self.retry_at, self.errors = set(), {}, {}
+        self.busy, self.retry_at, self.fails, self.errors = set(), {}, {}, {}
+        self.asked, self.results = {}, {}
+        self.lock, self.turn = threading.Lock(), threading.Lock()
 
     def request(self, domains):
         for domain in domains:
             domain = c.clean_domain(domain)
-            if domain in self.busy or time.time() < self.retry_at.get(domain, 0):
-                continue
-            if os.path.exists(f"{LIVE}/{domain}/fullchain.pem"):
+            if domain in self.busy or time.time() < self.retry_at.get(domain, 0) or not cert_due(self.live(domain)):
                 continue
             self.busy.add(domain)
             threading.Thread(target=self._issue, args=(domain,), daemon=True).start()
 
-    def _issue(self, domain):
+    def ask(self, asks):
+        """Work the administrator asked for. Each request has its own number and is done once."""
+        for a in asks:
+            if a["id"] in self.asked or a["kind"] not in ("renew", "auto", "test"):
+                continue
+            self.asked[a["id"]] = time.time()
+            threading.Thread(target=self._ask, args=(a["id"], c.clean_domain(a["domain"]), a["kind"]), daemon=True).start()
+        for k in [k for k, at in self.asked.items() if at < time.time() - 86400]:
+            del self.asked[k]
+
+    @staticmethod
+    def live(domain):
+        return read_cert(f"{LIVE}/{domain}/fullchain.pem") if read(f"{LIVE}/{domain}/privkey.pem") else None
+
+    def certbot(self, *args):
         os.makedirs(ROOT + "/var/www/acme", exist_ok=True)
-        code, out = run(["certbot", "certonly", "-n", "--agree-tos",
-                         "--register-unsafely-without-email", "--webroot", "-w", ROOT + "/var/www/acme",
-                         "--cert-name", domain, "-d", domain], timeout=240)
-        log("certificate", domain, "ok" if code == 0 else "failed: " + out[-400:])
-        if code:
-            self.retry_at[domain] = time.time() + 1800
-            self.errors[domain] = "证书申请失败，30 分钟后自动重试"
-        else:
-            self.errors.pop(domain, None)
-        self.busy.discard(domain)
+        with self.turn:
+            return run(["certbot", *args], timeout=240)
+
+    def obtain(self, domain, *more):
+        """Leaves a certificate alone that certbot thinks is still good, unless told otherwise."""
+        return self.certbot("certonly", "-n", "--agree-tos", "--register-unsafely-without-email", "--webroot", "-w", ROOT + "/var/www/acme",
+                            "--cert-name", domain, "-d", domain, *more)
+
+    def _issue(self, domain):
+        try:
+            code, out = self.obtain(domain)
+            if not code and cert_due(self.live(domain)):
+                code, out = 1, "certbot 没有换新证书"
+            log("certificate", domain, "ok" if code == 0 else "failed: " + out[-600:])
+            self.note(domain, code, out)
+        finally:
+            self.busy.discard(domain)
+
+    def note(self, domain, code, out):
+        with self.lock:
+            if not code:
+                for x in (self.retry_at, self.fails, self.errors):
+                    x.pop(domain, None)
+                return ""
+            n = self.fails[domain] = self.fails.get(domain, 0) + 1
+            at = time.time() + (300 if "Another instance" in out else self.WAIT[min(n, len(self.WAIT)) - 1])
+            if m := re.search(r"retry after (\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)", out, re.I):  # Let's Encrypt names the time itself
+                at = max(at, calendar.timegm(time.strptime(f"{m[1]} {m[2]}", "%Y-%m-%d %H:%M:%S")) + 60)
+            self.retry_at[domain] = at
+            self.errors[domain] = f"证书申请失败：{(why := cert_reason(out))}。北京时间 {beijing(at)} 自动重试"
+            return why
+
+    def _ask(self, number, domain, kind):
+        said, good = "", False
+        try:
+            if kind == "test":  # against the test servers of Let's Encrypt: changes nothing and counts towards no limit
+                if os.path.exists(f"{ROOT}/etc/letsencrypt/renewal/{domain}.conf"):
+                    code, out = self.certbot("renew", "-n", "--cert-name", domain, "--dry-run", "--no-random-sleep-on-renew")
+                else:
+                    code, out = self.obtain(domain, "--dry-run")
+                good, said = not code, cert_reason(out) if code else "测试通过，到期前会自动续期"
+            elif kind == "auto" and not cert_due(self.live(domain)):
+                good, said = True, "已换回自动证书"
+            else:
+                was = self.live(domain)
+                code, out = self.obtain(domain, *(["--force-renewal"] if kind == "renew" and was else []))
+                if not code and (cert_due(self.live(domain)) or kind == "renew" and was and self.live(domain)["fp"] == was["fp"]):
+                    code, out = 1, "certbot 没有换新证书"
+                why = self.note(domain, code, out)
+                good, said = not code, why or ("已换回自动证书" if kind == "auto" else "已拿到新证书，约一分钟内到达全部节点")
+            log("certificate", kind, domain, "ok" if good else "failed: " + out[-600:])
+        except Exception as exc:
+            log("certificate", kind, domain, "failed:", exc)
+            said = f"节点出错：{exc}"
+        with self.lock:
+            self.results[number] = {"ok": good, "message": said[:300]}
 
 
 # ---------- lists of countries and known attackers ----------
@@ -892,7 +1014,7 @@ class Agent:
         self.state = json.loads(read(STATE) or "{}")
         self.quality = Quality()
         self.health, self.issuer, self.jobs = Health(self.quality.add), Issuer(), Jobs()
-        self.domains, self.applied, self.error, self.upload = [], None, None, []
+        self.domains, self.own, self.applied, self.error, self.upload = [], set(), None, None, []
         self.reload_due, self.guard, self.catch_all = False, Guard(self.state), None
         here = os.path.dirname(os.path.abspath(__file__))
         self.build = hashlib.sha256("".join(read(f"{here}/{f}") for f in PROGRAM).encode()).hexdigest()[:12]
@@ -916,8 +1038,11 @@ class Agent:
         certs = {d: i for d in self.domains if (i := cert_info(d))}
         with self.jobs.lock:
             done = dict(self.jobs.results)
+        with self.issuer.lock:
+            asked = dict(self.issuer.results)
+            troubles = {d: e for d, e in self.issuer.errors.items() if d in self.domains and d not in self.own and cert_due(certs.get(d))}
         body = {"jobs": done, "stats": stats, "applied": self.applied, "error": self.error, "batch": s.get("batch"),
-                "health": self.health.result, "certs": certs, "cert_errors": self.issuer.errors, "bans": report["new"],
+                "health": self.health.result, "certs": certs, "cert_errors": troubles, "cert_done": asked, "bans": report["new"],
                 "update": read_json(f"{UPDATE}/status.json")}
         if self.upload:
             body["cert_files"] = {d: {"fullchain": read(f"{CERTS}/{d}/fullchain.pem"),
@@ -930,8 +1055,11 @@ class Agent:
         with self.jobs.lock:
             for k in done:
                 self.jobs.results.pop(k, None)
+        with self.issuer.lock:
+            for k in asked:
+                self.issuer.results.pop(k, None)
         self.upload = resp.get("want_certs", [])
-        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "jobs", "update")}
+        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "cert_asks", "jobs", "update")}
         write(STATE, json.dumps(s), 0o600)
         fetch_lists(self.url, self.cfg["token"], resp.get("lists") or {})
         again = self.apply(resp) or bool(self.upload)
@@ -947,14 +1075,17 @@ class Agent:
         primary = not resp.get("acme_proxy")
         sites = [c.clean_site(x) for x in resp["sites"]]
         self.domains = [x["domain"] for x in sites]
+        self.own = set(resp.get("own", []))  # uploaded by the administrator: certbot has no say in these
         changed = self.reload_due
         if primary:
             for d in self.domains:
+                if d in self.own:
+                    continue
                 full, key = read(f"{LIVE}/{d}/fullchain.pem"), read(f"{LIVE}/{d}/privkey.pem")
                 if full and key:
                     changed |= store_cert(d, full, key)
-        else:
-            for d, pair in resp.get("certs", {}).items():
+        for d, pair in resp.get("certs", {}).items():
+            if not primary or d in self.own:
                 changed |= store_cert(d, pair["fullchain"], pair["privkey"])
         before = (self.applied, self.error)
         self.reload_due = changed  # stays set until nginx has really reloaded
@@ -970,6 +1101,7 @@ class Agent:
         self.health.sites = sites
         if primary:
             self.issuer.request(resp.get("issue", []))
+            self.issuer.ask(resp.get("cert_asks", []))
         return before != (self.applied, self.error)
 
     def offline(self):

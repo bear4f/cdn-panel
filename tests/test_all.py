@@ -1,5 +1,6 @@
-import http.client, json, os, random, re, stat, subprocess, sys, tempfile, threading, time, unittest
+import http.client, json, os, random, re, ssl, stat, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
+from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 TMP = Path(tempfile.mkdtemp())
@@ -998,6 +999,157 @@ class Test(unittest.TestCase):
         self.assertEqual(self.req("DELETE", "/api/sites/a.example.com", {}, ck)[0], 200)
         self.assertEqual(self.req("DELETE", "/api/sites/a.example.com", {}, ck)[0], 404)
         self.assertEqual(self.req("GET", "/api/overview?range=x", cookie=ck)[0], 400)
+
+    # ---------- certificates ----------
+    def sign(self, name, names, days=90, ca=None, start=0):
+        """A certificate for several names, valid from `start` days from now -> (certificate, key) as text; ca: (cert file, key file)"""
+        d = self.root / ("c-" + re.sub(r"\W+", "", name)); d.mkdir(exist_ok=True); go = lambda *cmd: subprocess.run(["openssl", *map(str, cmd)], check=True, capture_output=True)
+        when = lambda x: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + x * 86400))
+        (d / "index").write_text(""); (d / "serial").write_text(os.urandom(8).hex())
+        (d / "conf").write_text(f"[ca]\ndefault_ca=x\n[x]\ndatabase={d}/index\nserial={d}/serial\nnew_certs_dir={d}\ndefault_md=sha256\npolicy=p\nx509_extensions=e\nunique_subject=no\n[p]\nO=optional\nCN=supplied\n"
+                                f"[e]\nbasicConstraints=critical,CA:{'FALSE' if ca else 'TRUE'}\nsubjectAltName={','.join('DNS:' + n for n in names)}\n[req]\ndistinguished_name=n\n[n]\n")
+        go("req", "-new", "-config", d / "conf", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", f"/O=Test/CN={name}", "-keyout", d / "k", "-out", d / "r")
+        go("ca", "-batch", "-notext", "-config", d / "conf", "-in", d / "r", "-out", d / "c", "-startdate", when(start - 1e-4), "-enddate", when(start + days), *(["-cert", ca[0], "-keyfile", ca[1]] if ca else ["-selfsign", "-keyfile", d / "k"]))
+        return (d / "c").read_text(), (d / "k").read_text()
+
+    def certbot(self, root, says="", days=90):
+        """Stands in for certbot: writes down how it was called, then fails with a message or leaves a new certificate."""
+        real = A.run
+        def run(cmd, timeout=60):
+            if cmd[0] != "certbot": return real(cmd, timeout)
+            self.calls.append(cmd[1:])
+            if says: return 1, says
+            if "--dry-run" not in cmd:
+                full, key = self.sign("Let's Encrypt, R" + str(len(self.calls)), ["a.example.com"], days)
+                live = root / "etc/letsencrypt/live/a.example.com"; live.mkdir(parents=True, exist_ok=True)
+                (live / "fullchain.pem").write_text(full); (live / "privkey.pem").write_text(key)
+            return 0, "ok"
+        self.calls = []
+        p = mock.patch.object(A, "run", run); p.start(); self.addCleanup(p.stop)
+        return p
+
+    def until(self, test):
+        end = time.monotonic() + 10
+        while not test():
+            self.assertLess(time.monotonic(), end, "nothing happened"); time.sleep(.01)
+
+    def test_certificate_upload_check(self):
+        C, d = P.cdn_certs, "a.example.com"
+        full, key = self.sign("one", [d, "www.example.com"]); wild, wkey = self.sign("wild", ["*.example.com"]); other, okey = self.sign("other", ["b.example.com"])
+        got = C.inspect(full, key, d)
+        self.assertEqual((got["names"], got["trusted"], got["issuer"]), ([d, "www.example.com"], False, "Test one")); self.assertIn("自签名", got["why"])
+        self.assertAlmostEqual(got["expires"] - got["start"], 90 * 86400, delta=20)
+        self.assertEqual(C.inspect(wild, wkey, d)["names"], ["*.example.com"])
+        self.assertTrue(C.covers(["*.Example.com"], d)); self.assertFalse(C.covers(["*.example.com"], "x.a.example.com")); self.assertFalse(C.covers(["*.com"], "example.com"))
+        # everything in one box, wrong order, Windows line ends, text around it
+        self.assertEqual(C.inspect("hello\n" + key + other + full, "", d)["fullchain"], full + other)
+        self.assertEqual(C.inspect(full.replace("\n", "\r\n"), key.replace("\n", "\r\n"), d)["fullchain"], full)
+        locked = subprocess.run(["openssl", "ec", "-aes256", "-passout", "pass:x"], input=key, capture_output=True, text=True).stdout
+        old, oldkey = self.sign("old", [d], start=-120)
+        for f, k, why in ((full, okey, "不是一对"), (other, okey, "不包含 a.example.com"), ("", key, "没有找到证书"), (full, "", "没有找到私钥"), (full, key + okey, "多个私钥"), (full, locked, "密码"),
+                          (old, oldkey, "已经过期"), (full[:200] + full[260:], key, "不完整"), ("x" * 50000, key, "太长"), (None, None, "没有找到证书")):
+            with self.assertRaises(ValueError, msg=why) as e: C.inspect(f, k, d)
+            self.assertIn(why, str(e.exception))
+        # signed by somebody the browser does not know, then by somebody it does
+        ca, _ = self.sign("ca", ["ca.example.com"]); cafile = self.root / "c-ca/c"
+        full, key = self.sign("leaf", [d], ca=(cafile, self.root / "c-ca/k"))
+        got = C.inspect(full, key, d); self.assertFalse(got["trusted"]); self.assertIn("中间证书", got["why"])
+        with mock.patch.object(ssl.SSLContext, "load_default_certs", lambda s, *a: s.load_verify_locations(cafile)):
+            got = C.inspect(full, key, d); self.assertEqual((got["trusted"], got["why"]), (True, ""))
+            self.assertIn("Cloudflare", "".join([C.inspect(*self.sign("x", [d]), d)["why"], "Cloudflare"]))
+
+    def test_certificate_own(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); d = "a.example.com"; self.panel.dns.result = {d: ["192.0.2.1"]}
+        r1, n1 = self.node("one", "192.0.2.1"); self.certbot(r1); make_cert(r1 / f"etc/letsencrypt/live/{d}", d)
+        r2, n2 = self.node("two", "192.0.2.2")
+        def round_():
+            for r, n in ((r1, n1),) * 3 + ((r2, n2),) * 2: use(r); n.sync()
+        at = lambda r: (r / f"etc/cdn-node/certs/{d}/fullchain.pem").read_text()
+        live = (r1 / f"etc/letsencrypt/live/{d}/fullchain.pem").read_text(); round_(); self.assertEqual((at(r1), at(r2)), (live, live))
+        full, key = self.sign("mine", [d]); body = {"fullchain": full, "privkey": key}
+        s, r, _ = self.req("POST", f"/api/certs/{d}/check", body, ck); self.assertEqual((s, r["trusted"], r["names"]), (200, False, [d])); self.assertNotIn("PRIVATE", json.dumps(r))
+        s, r, _ = self.req("PUT", f"/api/certs/{d}", body, ck); self.assertEqual(s, 400); self.assertIn("仍然使用", r["error"])
+        self.assertEqual(self.req("PUT", f"/api/certs/{d}", {**body, "anyway": True})[0], 401)
+        self.assertEqual(self.req("PUT", f"/api/certs/x.example.com", {**body, "anyway": True}, ck)[0], 404)
+        self.assertEqual(self.req("PUT", f"/api/certs/{d}", {**body, "anyway": True}, ck)[0], 200)
+        round_(); self.assertEqual((at(r1), at(r2)), (full, full)); self.assertEqual(self.store.all("SELECT * FROM certs"), [])
+        # certbot renews in the background, which changes nothing; the panel being away changes nothing either
+        make_cert(r1 / f"etc/letsencrypt/live/{d}", d); round_(); use(r1); n1.offline(); self.assertEqual((at(r1), at(r2)), (full, full)); self.assertEqual(self.calls, [])
+        s, view, _ = self.req("GET", "/api/certs", cookie=ck); row = view["rows"][0]
+        self.assertEqual((row["own"], row["issuer"], [n["state"] for n in row["nodes"]], view["blocked"]), (True, "Test mine", ["ok", "ok"], ""))
+        for path in ("/api/certs", "/api/overview", "/api/events"): self.assertNotIn("BEGIN", json.dumps(self.req("GET", path, cookie=ck)[1]))
+        # it is part of a backup and comes back from it
+        data = self.panel.backup.pack(); self.store.run("DELETE FROM own_certs"); self.panel.backup.restore(data, "t")
+        self.assertEqual(self.store.one("SELECT fullchain f, privkey k FROM own_certs"), {"f": full, "k": key})
+        # one machine left: the uploaded one has to stay
+        self.panel.delete_node(2, "t"); self.assertTrue(self.store.all("SELECT * FROM own_certs"))
+        r2, n2 = self.node("two", "192.0.2.2"); round_(); self.assertEqual(at(r2), full)
+        # back to the automatic one, without a gap
+        self.assertEqual(self.req("POST", f"/api/certs/{d}/renew", {}, ck)[0], 400)
+        self.assertEqual(self.req("POST", f"/api/certs/{d}/auto", {}, ck)[0], 200); self.assertEqual(self.req("POST", f"/api/certs/{d}/auto", {}, ck)[0], 400)
+        use(r1); n1.sync(); self.until(lambda: n1.issuer.results); self.assertEqual(at(r1), full); round_(); round_()
+        live = (r1 / f"etc/letsencrypt/live/{d}/fullchain.pem").read_text(); self.assertEqual((at(r1), at(r2)), (live, live)); self.assertEqual(self.calls, [])
+        self.assertEqual((self.store.all("SELECT * FROM own_certs"), self.store.one("SELECT state FROM cert_asks")["state"]), ([], "ok"))
+        # a primary node with the old program would not know what to do with it
+        self.store.run("UPDATE nodes SET stats=json_set(stats,'$.version','1.5.0') WHERE id=1")
+        s, r, _ = self.req("PUT", f"/api/certs/{d}", {**body, "anyway": True}, ck); self.assertEqual(s, 400); self.assertIn("先更新主节点", r["error"])
+        self.panel.delete_site(d, "t"); self.assertEqual(self.store.all("SELECT * FROM cert_asks"), [])
+
+    def test_certificate_renewal(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); d = "a.example.com"; self.panel.dns.result = {d: ["192.0.2.1"]}
+        r1, n1 = self.node("one", "192.0.2.1"); live = r1 / f"etc/letsencrypt/live/{d}"
+        self.assertEqual([A.c.renew_before(0, x * 86400) // 86400 if not s else A.c.renew_before(s, s + x * 86400) / 86400 for s, x in ((1, 90), (1, 64), (1, 45), (0, 90))], [20, 16, 11.25, 20])
+        # certbot's own timer failed: the certificate has 10 days left, so the node steps in
+        live.mkdir(parents=True); full, key = self.sign("late", [d], start=-80)
+        (live / "fullchain.pem").write_text(full); (live / "privkey.pem").write_text(key)
+        patch = self.certbot(r1, "  Domain: a.example.com\n  Type:   connection\n  Detail: 192.0.2.1: Fetching http://a.example.com/.well-known/acme-challenge/x: Timeout during connect (likely firewall problem)\n\nHint: x")
+        n1.sync(); n1.sync(); self.until(lambda: n1.issuer.errors and not n1.issuer.busy); n1.sync(); n1.sync()
+        self.assertEqual(len(self.calls), 1); self.assertNotIn("--force-renewal", self.calls[0])
+        said = self.panel.overview("24h")["sites"][0]["cert_error"]
+        for word in ("80 端口", "Timeout during connect", "自动重试"): self.assertIn(word, said)
+        n1.issuer.retry_at.clear(); patch.stop(); patch = self.certbot(r1); n1.sync(); self.until(lambda: self.calls and not n1.issuer.busy); n1.sync(); n1.sync()
+        self.assertIsNone(self.panel.overview("24h")["sites"][0]["cert_error"]); row = self.panel.certs.view()["rows"][0]
+        self.assertEqual((row["issuer"], row["due"], row["own"]), ("Test Let's Encrypt, R1", False, False)); n1.sync(); self.assertEqual(len(self.calls), 1)
+        # by hand: a test changes nothing, a renewal really gets a new one, once a day
+        before = (live / "fullchain.pem").read_text()
+        def ask(kind, want=200):
+            s, r, _ = self.req("POST", f"/api/certs/{d}/{kind}" if kind else "/api/certs/test", {}, ck); self.assertEqual(s, want, r)
+            if want == 200:
+                n1.sync(); self.until(lambda: n1.issuer.results); n1.sync(); n1.sync()
+            return r.get("error") or self.panel.certs.view()["rows"][0]["ask"]
+        self.assertEqual(ask("test")["state"], "ok"); self.assertIn("--dry-run", self.calls[-1]); self.assertEqual(self.calls[-1][0], "certonly")
+        (r1 / "etc/letsencrypt/renewal").mkdir(); (r1 / f"etc/letsencrypt/renewal/{d}.conf").write_text("x"); ask(""); self.assertEqual(self.calls[-1][0], "renew"); self.assertIn("--no-random-sleep-on-renew", self.calls[-1])
+        self.assertEqual((live / "fullchain.pem").read_text(), before); self.assertIn("今天刚签发", ask("renew", 400)); self.assertEqual(ask("nonsense", 404), "没有这个操作")
+        self.store.run("UPDATE nodes SET certs=json_set(certs,'$.\"a.example.com\".start',1000)")
+        self.assertEqual(ask("renew")["state"], "ok"); self.assertIn("--force-renewal", self.calls[-1]); self.assertNotEqual((live / "fullchain.pem").read_text(), before)
+        self.assertEqual((r1 / f"etc/cdn-node/certs/{d}/fullchain.pem").read_text(), (live / "fullchain.pem").read_text())
+        # a failure keeps the certificate, and asking again at once is refused
+        patch.stop(); self.certbot(r1, "too many certificates (5) already issued for this exact set of domains in the last 168h0m0s, retry after 2099-01-01 00:00:00 UTC: see https://letsencrypt.org/docs/rate-limits/")
+        self.store.run("UPDATE nodes SET certs=json_set(certs,'$.\"a.example.com\".start',1000)"); r = ask("renew"); self.assertEqual(r["state"], "bad"); self.assertIn("太多", r["message"]); self.assertGreater(n1.issuer.retry_at[d], 4e9)
+        self.store.run("UPDATE nodes SET certs=json_set(certs,'$.\"a.example.com\".start',1000)"); self.assertIn("15 分钟", ask("renew", 400))
+        # DNS elsewhere, no answer from the node, node away
+        self.panel.dns.result = {d: ["192.0.2.1", "198.51.100.9"]}; self.assertIn("只指向", ask("test", 400)); self.assertIn("没有可以测试", ask("", 400)); self.panel.dns.result = {d: ["192.0.2.1"]}
+        self.assertEqual(self.req("POST", f"/api/certs/{d}/test", {}, ck)[0], 200); self.store.run("UPDATE cert_asks SET ts=ts-7200"); self.panel.certs.waiting({d}); self.assertEqual(self.store.one("SELECT message FROM cert_asks")["message"], "节点没有返回结果")
+        self.store.run("UPDATE nodes SET last_seen=5"); self.assertIn("不在线", ask("test", 400))
+
+    def test_certificate_reasons(self):
+        for out, why in (("Another instance of Certbot is already running.", "正在忙"), ("Command '['certbot']' timed out after 240 seconds", "太久"), ("[Errno 2] No such file or directory: 'certbot'", "没有安装"),
+                         ("Type:   dns\n  Detail: DNS problem: NXDOMAIN looking up A for x - check that a DNS record exists", "DNS 记录"), ("Type: caa\nDetail: CAA record for x prevents issuance", "CAA"),
+                         ("Type:   unauthorized\n  Detail: 192.0.2.9: Invalid response from http://x/.well-known: 404", "没有到达节点"), ("Type: unauthorized\nDetail: The key authorization file from the server did not match", "没有到达节点"),
+                         ("Type: connection\nDetail: 192.0.2.9: Fetching http://x: Connection refused", "80 端口"), ("Type: connection\nDetail: Fetching http://x: Too many redirects", "80 端口"), ("urn:ietf:params:acme:error:rateLimited :: too many failed authorizations (5) recently", "次数太多"),
+                         ("requests.exceptions.ConnectionError: HTTPSConnectionPool(host='acme-v02.api.letsencrypt.org', port=443): Max retries exceeded", "连不上 Let's Encrypt"), ("Saving debug log to /x\nsomething odd\nAsk for help or search", "something odd"), ("", "没有成功")):
+            self.assertIn(why, A.cert_reason(out), out)
+
+    def test_flow(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); self.panel.save_site({**SITE, "domain": "b.example.com"}, "t"); now = P.now()
+        for d, act, blocked, ts in (("a.example.com", "waf-file", 0, now), ("a.example.com", "waf-file", 1, now), ("b.example.com", "waf-file", 1, now), ("a.example.com", "country", 1, now), ("a.example.com", "", 0, now), ("a.example.com", "ip", 1, now - 90000)):
+            self.store.run("INSERT INTO requests(ts,node,domain,ip,act,blocked) VALUES(?,1,?,'203.0.113.1',?,?)", ts, d, act, blocked)
+        self.store.run("INSERT INTO traffic VALUES(?,1,'a.example.com',50,1,0,0,0,0)", now // 3600 * 3600)
+        for node, d in ((1, "a.example.com"), (None, "")): self.store.run("INSERT INTO bans(ip,ts,until,why,domain,node) VALUES('203.0.113.1',?,?,'x',?,?)", now, now + 99, d, node)
+        r = self.req("GET", "/api/flow?domain=a.example.com", cookie=ck)[1]
+        self.assertEqual((r["acts"], r["total"], r["bans"], r["ban"], r["lists"]), ({"waf-file": {"n": 1, "seen": 1}, "country": {"n": 1, "seen": 0}}, 50, 1, True, {"drop": "block", "ipsum": "check"}))
+        self.assertEqual(self.req("GET", "/api/flow", cookie=ck)[1]["acts"]["waf-file"], {"n": 2, "seen": 1})
+        self.assertEqual(self.req("GET", "/api/flow?domain=x.example.com", cookie=ck)[0], 404); self.assertEqual(self.req("GET", "/api/flow")[0], 401)
 
     def test_nodes_end_to_end(self):
         self.panel.save_site(SITE, "t"); self.panel.dns.result = {"a.example.com": ["192.0.2.1"]}
