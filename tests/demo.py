@@ -73,7 +73,7 @@ for i, name, extra in ((4, "首尔 1", dict(build="old", version="1.1.9")), (5, 
     s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", P.sha(str(i)), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
 st["version"] = C.VERSION; s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st)); s.run("UPDATE nodes SET applied=?", s.get("version"))
 P.UPDATES = d; Path(d, "ready").touch()
-P.Updater.fetch = lambda self, url, accept="": "1.7.0" if url.endswith("VERSION") else "a" * 40
+P.Updater.fetch = lambda self, url, accept="": "1.8.0" if url.endswith("VERSION") else "a" * 40
 def pretend():
     tried = set()
     while True:
@@ -89,7 +89,7 @@ def pretend():
             with P.LOCK: p.certs.take(s.one("SELECT * FROM nodes WHERE id=1"), {a["id"]: dict(ok=a["domain"] != "chat.example.com", message=said if a["domain"] != "chat.example.com" else "Let's Encrypt 连不上域名的 80 端口，请检查节点的防火墙")})
         if os.path.exists(p.updater.request):
             os.remove(p.updater.request)
-            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.7.0"))); time.sleep(wait)
+            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.8.0"))); time.sleep(wait)
 threading.Thread(target=pretend, daemon=True).start()
 P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"], "blog.example.com": []}.get(d, ["192.0.2.1"])
 # failover and backups: a pretend Cloudflare where one domain has already been moved off the machine that is offline
@@ -108,6 +108,17 @@ s.run("INSERT INTO own_certs(domain,fp,fullchain,privkey,info,created) VALUES('i
 for i, fp in ((1, "own"), (2, "old"), (4, "own"), (5, "own")): s.run("UPDATE nodes SET certs=? WHERE id=?", json.dumps({**auto, "img.example.com": {**own, "fp": fp}}), i)
 s.run("UPDATE nodes SET cert_errors=? WHERE id=1", json.dumps({"chat.example.com": "证书申请失败：Let's Encrypt 连不上域名的 80 端口，请检查节点的防火墙和域名的 AAAA 记录。北京时间 12-24 18:30 自动重试"}))
 s.run("INSERT INTO cert_asks(domain,id,kind,ts,state,message,done) VALUES('shop.example.com','1','test',?,'ok','测试通过，到期前会自动续期',?)", now - 7200, now - 7160)
+s.run("UPDATE nodes SET applied=?", s.get("version"))
+# a real (self-signed) certificate so its details can be opened, notes, and two charts
+import subprocess
+pem = Path(tempfile.mkdtemp())
+if not subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "90", "-subj", "/CN=shop.example.com", "-addext", "subjectAltName=DNS:shop.example.com", "-keyout", pem / "k", "-out", pem / "c"], capture_output=True).returncode:
+    s.run("INSERT OR REPLACE INTO certs VALUES('shop.example.com','x',?,'')", (pem / "c").read_text())
+s.set("cert_notes", json.dumps({"img.example.com": "图片站，买的泛域名证书", "shop.example.com": "主站"}))
+import cdn_graph as G
+for key, sites, mode in (("full", ["shop.example.com", "app.example.com"], "block"), ("login", [], "log")):
+    t = next(t for t in G.TEMPLATES if t["id"] == key)
+    p.graphs.save({"name": t["name"], "nodes": t["nodes"], "sites": sites, "all": not sites, "mode": mode}, "管理员")
 s.run("UPDATE nodes SET applied=?", s.get("version"))
 p.backup.make("hand")
 P.serve()

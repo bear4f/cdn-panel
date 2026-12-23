@@ -332,10 +332,11 @@ class Test(unittest.TestCase):
     def test_waf_patterns(self):
         hit = lambda u: next((k for k, p in C.WAF if re.search(p, u, re.I)), "")
         for u, k in {"/.env": "file", "/a/.git/config": "file", "/db.sql.gz": "file", "/wp-config.php.bak": "file", "/wp-config-sample.php?file=../../etc/passwd": "path", "/x?f=..%2f..%2fetc": "path", "/a?f=....//....//etc": "path",
-                     "/?id=1%27%20or%20%271%27=%271": "sqli", "/?id=1+union+all+select+1": "sqli", "/?q=%3Cscript%3Ealert(1)": "xss", "/?q=%22%20onerror=x": "xss", "/?x=${jndi:ldap://a}": "rce", "/?a=php://input": "rce", "/index.php?s=/x/invokefunction&f=system(1)": "rce", "/?c=;wget%20http://x": "rce"}.items():
+                     "/?id=1%27%20or%20%271%27=%271": "sqli", "/?id=1+union+all+select+1": "sqli", "/?q=%3Cscript%3Ealert(1)": "xss", "/?q=%22%20onerror=x": "xss", "/?x=${jndi:ldap://a}": "rce", "/?a=php://input": "lfi", "/?p=file:///etc/x": "lfi", "/?p=data://text/plain;base64,x": "lfi", "/?u=http://169.254.169.254/latest/meta-data": "ssrf", "/?u=gopher://127.0.0.1:6379/_x": "ssrf", "/a%0d%0aSet-Cookie:x": "crlf", "/?r=x%0d%0aLocation:%20http://a": "crlf",
+                     "/wp-content/uploads/2026/01/a.php": "upload", "/uploads/a.php.jpg": "upload", "/upload/x.jsp?c=1": "upload", "/?x=%3C!ENTITY%20a": "xxe", "/?x=<!DOCTYPE%20a%20[": "xxe", "/?x=expect://id": "lfi", "/?x=;phar://a": "rce", "/index.php?s=/x/invokefunction&f=system(1)": "rce", "/?c=;wget%20http://x": "rce"}.items():
             self.assertEqual(hit(u), k, u)
         for u in ("/", "/wp-admin/post.php?post=12&action=edit", "/.well-known/acme-challenge/x", "/?s=select+a+union", "/wp-content/plugins/a/b.min.js?ver=6.4.2", "/api/v1/session?position=3&reason=load", "/2026/%E6%96%87%E7%AB%A0/", "/wp-config.php",
-                  "/?url=https://github.com/a/b.git", "/a..b/c", "/style...css", "/o'brien?x=1", "/api/data?on=1&error=2", "/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fa.com%2F&format=xml", "/page?description=rock+and+roll", "/system/status", "/?q=java%20script"):
+                  "/?url=https://github.com/a/b.git", "/a..b/c", "/style...css", "/o'brien?x=1", "/api/data?on=1&error=2", "/wp-json/oembed/1.0/embed?url=https%3A%2F%2Fa.com%2F&format=xml", "/page?description=rock+and+roll", "/?redirect_uri=http://localhost:3000/cb", "/?text=line1%0d%0aline2:%20x", "/?next=https://a.com/x", "/uploads/2026/photo.jpg", "/index.php/apps/files/", "/?file=report.pdf", "/upload.php", "/?data=1", "/?img=data:image/png;base64,xx", "/system/status", "/?q=java%20script"):
             self.assertEqual(hit(u), "", u)
 
     def test_requests_and_reports(self):
@@ -1150,6 +1151,163 @@ class Test(unittest.TestCase):
         self.assertEqual((r["acts"], r["total"], r["bans"], r["ban"], r["lists"]), ({"waf-file": {"n": 1, "seen": 1}, "country": {"n": 1, "seen": 0}}, 50, 1, True, {"drop": "block", "ipsum": "check"}))
         self.assertEqual(self.req("GET", "/api/flow", cookie=ck)[1]["acts"]["waf-file"], {"n": 2, "seen": 1})
         self.assertEqual(self.req("GET", "/api/flow?domain=x.example.com", cookie=ck)[0], 404); self.assertEqual(self.req("GET", "/api/flow")[0], 401)
+
+    # ---------- charts ----------
+    def nginx(self, text):
+        """Enough of nginx to answer one question: what is the value of this variable for this request?"""
+        words, defs, i = re.findall(r'"[^"]*"|[;{}]|[^\s;{}"]+(?:\$\{\w+\}[^\s;{}"]*)*', re.sub(r"(?m)^\s*#.*$", "", text)), {}, 0
+        while i < len(words):
+            if words[i] in ("map", "geo") and (words[i + 2] == "{" or words[i + 3:i + 4] == ["{"]):
+                kind, end = words[i], words.index("{", i); name, source = words[end - 1], words[i + 1] if end - i == 3 else "$remote_addr"
+                rows, row, i = [], [], end + 1
+                while words[i] != "}":
+                    if words[i] == ";": rows.append(row); row = []
+                    else: row.append(words[i].strip('"'))
+                    i += 1
+                self.assertNotIn(name, defs, "defined twice"); defs[name] = (kind, source.strip('"'), [r for r in rows if len(r) == 2])
+            i += 1
+        def fill(text, env): return re.sub(r"\$\{(\w+)\}|\$(\w+)", lambda m: value("$" + (m[1] or m[2]), env), text)
+        def value(var, env):
+            if var in env: return env[var]
+            kind, source, rows = defs[var]
+            key, out = fill(source, env), next((v for k, v in rows if k == "default"), "")
+            if kind == "geo":
+                return next((v for k, v in rows if k[0].isdigit() and L.ipaddress.IPv4Address(key) in L.ipaddress.IPv4Network(k)), out)
+            exact = next((v for k, v in rows if k == key and k != "default"), None)
+            if exact is None: exact = next((v for k, v in rows if k[:1] == "~" and re.search(k.lstrip("~*").replace(r"\z", r"\Z"), key, re.I if k[:2] == "~*" else 0)), out)
+            return fill(exact, env)
+        return value, defs
+
+    def complete(self, conf):
+        """nginx refuses a file that uses a name nobody defined. Our own names all begin with cdn_."""
+        used = {a or b for a, b in re.findall(r"\$\{(cdn_\w+)\}|\$(cdn_\w+)", conf)}
+        self.assertEqual(used - {n[1:] for n in self.nginx(conf)[1]}, set())
+
+    def test_no_unknown_names(self):
+        for guard in ("off", "auto", "strict"):
+            for attack in (False, True):
+                for more in ({}, {"waf": "off"}, {"waf": "block", "waf_skip": ["/x/*"], "geo_mode": "deny", "geo_list": ["RU"], "geo_act": "check", "hotlink": True, "xmlrpc_off": True, "login_limit": 5, "limits": [{"path": "/*", "n": 5, "per": "s"}],
+                                                   "rate_kb": 100, "rate_conn": 2, "maint": True, "err_page": "all", "ip_deny": ["198.51.100.7"], "ua_deny": ["bad-bot"]}):
+                    for first in (None, 0, 1):
+                        graphs = [] if first is None else C.clean_graphs([{**t, "id": i + 1, "mode": ("log", "block")[(i + first) % 2], "all": True} for i, t in enumerate(P.cdn_graph.TEMPLATES)])
+                        self.complete(C.http_conf(graphs=graphs) + C.render_site({**SITE, "options": {"guard": guard, **more}}, True, secret="k", attack=attack, graphs=graphs))
+
+    def chart(self, *nodes, **more):
+        return {"id": 1, "name": "x", "mode": "block", "all": True, "nodes": [{"id": 1, "type": "start", "yes": 2}, *({"id": i + 2, **n} for i, n in enumerate(nodes))], **more}
+
+    def test_chart_checks(self):
+        ip, block = {"type": "ip", "ips": ["198.51.100.1"]}, {"type": "block"}
+        good = C.clean_graph(self.chart({**ip, "yes": 3, "x": "12", "name": " 办公室 "}, block))
+        self.assertEqual((good["nodes"][1]["name"], good["nodes"][1]["x"], good["nodes"][1]["no"], good["nodes"][2]["name"]), ("办公室", 12, 0, "阻止"))
+        self.assertEqual(C.clean_graph(good), good)
+        for why, bad in (("一个圈", self.chart({**ip, "yes": 3}, {**ip, "no": 2})), ("一个圈", self.chart({**ip, "yes": 2})), ("一个圈", self.chart(block, {**ip, "yes": 4}, {**ip, "yes": 3})), ("不存在的地方", self.chart({**ip, "yes": 9})),
+                         ("不存在的地方", self.chart({**ip, "yes": 1})), ("还没有填写 IP", self.chart({"type": "ip"})), ("还没有选择国家", self.chart({"type": "geo"})), ("还没有填写关键词", self.chart({"type": "ua"})), ("还没有填写路径", self.chart({"type": "path"})),
+                         ("至少要打开一项", self.chart({"type": "waf"})), ("选项不存在", self.chart({"type": "waf", "kinds": ["x"]})), ("IP 格式不对", self.chart({"type": "ip", "ips": ["1.2.3.4; }"]})), ("路径格式不对", self.chart({"type": "path", "paths": ['/a"']})),
+                         ("只能用英文", self.chart({"type": "ua", "words": ["a$b\\"]})), ("至少 3 个字符", self.chart({"type": "ua", "words": ["a*"]})), ("请求方法不对", self.chart({"type": "path", "methods": ["GET|X"]})), ("国家代码", self.chart({"type": "geo", "countries": ["C1"]})),
+                         ("不认识的节点", self.chart({"type": "lua"})), ("只有一个", self.chart({"type": "start"})), ("只有一个", {**self.chart(), "nodes": []}), ("只有一个", self.chart(block, {"type": "block", "id": 2})), ("最多 40", self.chart(*[block] * 40)),
+                         ("格式不对", self.chart(mode="x")), ("格式不对", 5), ("节点编号", {**self.chart(), "nodes": [{"id": "1; }", "type": "start"}]}), ("30 个字", self.chart(name="x" * 31))):
+            with self.assertRaises(ValueError, msg=(why, bad)) as e: C.clean_graph(bad)
+            self.assertIn(why, str(e.exception))
+        self.assertEqual(C.clean_graph(self.chart({"type": "ip"}, mode="off"))["nodes"][1]["ips"], [])  # a draft may be unfinished
+        self.assertEqual(len(C.clean_graph(self.chart(block, {"type": "geo"}))["nodes"]), 3)  # and so may a step nobody comes to
+        with self.assertRaises(ValueError): C.clean_graphs([good, good])
+        with self.assertRaises(ValueError): C.clean_graphs([{**good, "id": i + 1} for i in range(11)])
+        self.assertEqual(C.clean_graphs([self.chart({"type": "from the future"}), {**good, "id": 2}, 5], strict=False), [{**good, "id": 2}]); self.assertEqual(C.clean_graphs("x", strict=False), [])
+        plain = C.render_site(SITE, True, secret="k")
+        for other in ([{**good, "mode": "off"}], [{**good, "all": False, "sites": ["b.example.com"]}]): self.assertEqual(C.render_site(SITE, True, secret="k", graphs=other), plain)
+        self.assertEqual(C.http_conf(graphs=[{**good, "mode": "off"}]), C.http_conf())
+        long = C.clean_graph(self.chart(*[{**ip, "no": i + 3} for i in range(38)], block)); self.complete(C.http_conf(graphs=[long]) + C.render_site(SITE, True, secret="k", graphs=[long]))
+
+    def test_chart_same_answer(self):
+        """The nginx rules and the simulator on the page must agree about every request."""
+        G, uid, waf = P.cdn_graph, C.ident("a.example.com"), C.clean_waf()
+        token = lambda conf: re.search(r"\\\|([0-9a-f]{32})\\\|", conf)[1]
+        cc = {"198.51.100.1": "CN", "198.51.100.2": "US", "203.0.113.9": "RU"}; bad = {"203.0.113.9": "b", "198.51.100.2": "i"}
+        asks = [(ip, m, u, ua, done) for ip in cc for m in ("GET", "POST") for ua in ("", "Mozilla/5.0 Chrome", "curl/8.1", "sqlmap/1") for done in (False, True)
+                for u in ("/", "/wp-login.php", "/wp-admin/x.php?a=1", "/wp-admin/admin-ajax.php", "/api/x", "/.env", "/?f=php://filter/x", "/a.css", "/?u=http://169.254.169.254/latest", "/uploads/2026/a.php", "/a//b/../wp-login.php", "/skip/.env")]
+        ends = set()
+        for t in G.TEMPLATES:
+            g = C.clean_graph({**t, "id": 7, "mode": "block", "all": True}); options = {"waf": "off", "guard": "off", "lists": False}
+            conf = C.http_conf(graphs=[g]) + C.render_site({**SITE, "options": options}, True, secret="k", graphs=[g]); value = self.nginx(conf)[0]
+            quiet = [{**g, "mode": "log"}]; notes = self.nginx(C.http_conf(graphs=quiet) + C.render_site({**SITE, "options": options}, True, secret="k", graphs=quiet))[0]
+            for ip, method, uri, ua, done in asks:
+                path = C.plain_path(uri)
+                env = {"$remote_addr": ip, "$cdn_free": "0", "$cdn_cc": cc[ip], "$cdn_bad": bad.get(ip, ""), "$http_user_agent": ua, "$request_method": method, "$request_uri": uri, "$uri": path, "$http_upgrade": "",
+                       "$http_authorization": "", "$http_x_emby_authorization": "", "$http_x_emby_token": "", "$cookie_cdn_ck": (token(conf) if done and "cdn_fk_" in conf else ""), "$binary_remote_addr": ip}
+                way, end = G.walk(g, {"ip": ip, "cc": cc[ip], "bad": [k for k, n in (("drop", "db"), ("ipsum", "ib")) if bad.get(ip, "-") in n], "ua": ua, "method": method, "uri": uri, "path": path, "passed": done,
+                                      "page": method == "GET" and not C.NO_CHECK.search(path)}, waf)
+                act, deny = value(f"$cdn_act_{uid}", env), value(f"$cdn_deny_{uid}", env); ends.add(end)
+                asked = value(f"$cdn_ck_{uid}", env) if f"$cdn_ck_{uid} " in conf else "0"
+                want = {"pass": ("", "0", "0"), "block": (f"flow-7-{way[-1][0]}", "1", asked), "check": ("", "0", "1")}[end]
+                self.assertEqual((act, deny, asked), want, (t["id"], env, way))
+                env["$cookie_cdn_ck"] = ""
+                self.assertEqual(notes(f"$cdn_deny_{uid}", env), "0"); self.assertEqual(notes(f"$cdn_act_{uid}", env), "" if G.walk(g, {"ip": ip, "cc": cc[ip], "bad": [k for k, n in (("drop", "db"), ("ipsum", "ib")) if bad.get(ip, "-") in n], "ua": ua,
+                    "method": method, "uri": uri, "path": path, "passed": False, "page": method == "GET" and not C.NO_CHECK.search(path)}, waf)[1] == "pass" else notes(f"$cdn_act_{uid}", env) or "nothing written down")
+                self.assertEqual(value(f"$cdn_act_{uid}", {**env, "$cdn_free": "1"}), "")
+        self.assertEqual(ends, {"pass", "block", "check"})
+
+    def test_chart_with_request_check(self):
+        """A note never hides a refusal, and the allow list of the site beats every chart."""
+        uid, block = C.ident("a.example.com"), {"type": "block"}
+        every = lambda i, mode: C.clean_graph({**self.chart({"type": "path", "paths": ["/*"], "yes": 3}, block), "id": i, "mode": mode})
+        def ask(uri, graphs, ip="203.0.113.1", **o):
+            conf = C.http_conf(graphs=graphs) + C.render_site({**SITE, "options": {"guard": "off", **o}}, True, secret="k", graphs=graphs); self.complete(conf); value = self.nginx(conf)[0]
+            env = {"$remote_addr": ip, "$cdn_free": "0", "$cdn_bad": "", "$http_user_agent": "Mozilla/5.0", "$request_method": "GET", "$request_uri": uri, "$uri": uri}
+            return value(f"$cdn_act_{uid}", env), value(f"$cdn_deny_{uid}", env)
+        log, on = every(1, "log"), every(2, "block")
+        self.assertEqual(ask("/.env", [log], waf="block"), ("waf-file", "1")); self.assertEqual(ask("/.env", [log], waf="log"), ("waf-file", "0")); self.assertEqual(ask("/", [log], waf="log"), ("flow-1-3", "0"))
+        self.assertEqual(ask("/.env", [log, on], waf="log"), ("flow-2-3", "1")); self.assertEqual(ask("/", [log, on], waf="off"), ("flow-2-3", "1")); self.assertEqual(ask("/", [log, every(12, "log")][::-1], waf="off"), ("flow-12-3", "0"))
+        self.assertEqual(ask("/", [on], ip_allow=["203.0.113.1"]), ("", "0")); self.assertEqual(ask("/", [on], ip_deny=["203.0.113.1"]), ("ip", "1"))
+        seen = C.clean_graph(self.chart({"type": "waf", "kinds": ["file"], "yes": 3}, block)); self.assertEqual(ask("/a/.env", [seen], waf="off"), ("flow-1-3", "1")); self.assertEqual(ask("/a/.env", [seen], waf="off", waf_skip=["/a/*"]), ("", "0"))
+
+    def test_chart_pages(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); self.panel.save_site({**SITE, "domain": "b.example.com"}, "t"); go = lambda m, p, b=None: self.req(m, "/api/graphs" + p, b, ck)[:2]
+        chart = self.chart({"type": "bad", "kinds": ["ipsum"], "yes": 4, "no": 3}, {"type": "geo", "countries": ["RU"], "yes": 4}, {"type": "block"}, all=False, sites=["b.example.com", "gone.example.com"])
+        self.assertEqual(self.req("GET", "/api/graphs")[0], 401); self.assertEqual(go("GET", "")[1]["list"], [])
+        before = self.store.get("version"); self.assertEqual(go("POST", "", chart), (200, {"id": 1})); self.assertNotEqual(self.store.get("version"), before)
+        self.assertEqual(go("GET", "")[1]["list"][0]["sites"], ["b.example.com"]); self.assertEqual(go("POST", "", {**chart, "sites": []})[0], 400); self.assertEqual(go("POST", "", {**chart, "sites": [], "mode": "off"})[1], {"id": 2})
+        self.assertEqual(go("PUT", "/9", chart)[0], 404); self.assertEqual(go("DELETE", "/9")[0], 404); self.assertEqual(go("DELETE", "/2")[0], 200); self.assertEqual(go("POST", "", {**chart, "name": "第三个"})[1], {"id": 3})  # numbers are never used again
+        s, bad = go("PUT", "/1", {**chart, "nodes": chart["nodes"][:1] + [{"id": 2, "type": "ip", "yes": 0}]}); self.assertEqual(s, 400); self.assertIn("还没有填写 IP", bad["error"])
+        # nodes get the lists the charts need, and only the sites meant are changed
+        lists = self.panel.lists; lists.save({"drop": "off", "ipsum": "off"}); lists.store("bad", "i 203.0.113.9/32\n"); lists.store("country", f"{L.number('203.0.113.0')} {L.number('203.0.113.99')} RU\n")
+        self.assertEqual(self.panel.graphs.wants(), (True, {"ipsum"})); sent = []; lists.state = {"country": {"at": time.time()}}; lists.fetch = lambda url: sent.append(url) or ""; lists.update(); self.assertEqual(len(sent), 1)
+        root, one = self.node("one", "192.0.2.10"); one.sync(); http = (root / "etc/nginx/conf.d/cdn-http.conf").read_text(); self.assertIsNone(one.error)
+        for word in ("cdn-lists/bad-", "cdn-lists/country-", "$cdn_t1_2 ", "$cdn_t3_2 "): self.assertIn(word, http)
+        self.assertNotIn("$cdn_t2_", http)
+        for d, name in (("a.example.com", ["a.example.com"]), ("b.example.com", ["b.example.com"])):
+            pair = self.sign("s" + d[0], name); live = root / f"etc/letsencrypt/live/{d}"; live.mkdir(parents=True); (live / "fullchain.pem").write_text(pair[0]); (live / "privkey.pem").write_text(pair[1])
+        one.sync(); read = lambda d: (root / f"etc/nginx/sites-enabled/cdn-{d}.example.com.conf").read_text(); self.assertNotIn("flow-", read("a")); self.assertIn('"flow-1-4"', read("b")); self.assertIn('"flow-3-4"', read("b"))
+        # one made-up request
+        ask = lambda **b: go("POST", "/try", {"graph": chart, "ip": "203.0.113.5", **b})
+        self.assertEqual(ask(url="https://b.example.com/x?y=1#z")[1], {"way": [[1, "yes"], [2, "no"], [3, "yes"], [4, ""]], "end": "block", "cc": "RU", "on": [], "free": False, "page": True})
+        self.assertEqual((ask(ip="203.0.113.9")[1]["way"], ask(ip="8.8.8.8")[1]["end"], ask(ip="192.0.2.10")[1]["free"]), ([[1, "yes"], [2, "yes"], [4, ""]], "pass", True))
+        self.assertEqual([ask(ip="x")[0], ask(method="X")[0], go("POST", "/try", {"ip": "8.8.8.8"})[0], go("POST", "/try", {"graph": 5, "ip": "8.8.8.8"})[0]], [400] * 4)
+        # hits, names in the log, and what happens when a domain goes away
+        for act, blocked in (("flow-1-4", 1), ("flow-1-4", 0), ("waf-file", 1)): self.panel._requests(1, [[time.time(), "b.example.com", "203.0.113.5", "GET", "/", "", 403, 10, 1, "", "", "x", act, blocked, "HTTP/2.0"]], {"b.example.com"})
+        self.assertEqual(go("GET", "")[1]["hits"], {"1-4": {"n": 1, "seen": 1}}); self.assertEqual(self.req("GET", "/api/sites/b.example.com/logs", cookie=ck)[1]["graphs"]["3"], {"name": "第三个", "nodes": {"4": "阻止"}})
+        self.assertEqual([g["id"] for g in self.req("GET", "/api/flow?domain=b.example.com", cookie=ck)[1]["graphs"]], [1, 3]); self.assertEqual(self.req("GET", "/api/flow?domain=a.example.com", cookie=ck)[1]["graphs"], [])
+        self.panel.backup.make("hand"); saved = self.panel.backup.files()[0]["name"]
+        self.panel.delete_site("b.example.com", "t"); self.assertEqual([g["sites"] for g in self.panel.graphs.saved()["list"]], [[], []]); self.assertEqual(self.panel.graphs.wants(), (False, set()))  # never becomes "all"
+        self.panel.backup.restore(self.panel.backup.read(saved), "t", trusted=True); self.assertEqual([g["sites"] for g in self.panel.graphs.saved()["list"]], [["b.example.com"]] * 2)
+        # an older node program forgets everything when it meets a word it does not know
+        self.panel.rules_save({"waf": {"off": ["ssrf", "xss"]}}, "t"); node = self.store.one("SELECT * FROM nodes"); self.assertEqual(self.panel.guard_for(node)["waf"]["off"], ["xss", "ssrf"])
+        self.assertEqual(self.panel.guard_for({**node, "stats": '{"version": "1.6.0"}'})["waf"]["off"], ["xss"]); self.assertEqual(self.panel.graphs.view()["old"], [])
+
+    def test_certificate_several(self):
+        ck = self.login(); root, one = self.node("one", "192.0.2.10"); one.sync()
+        for d in ("a.example.com", "b.example.com", "c.example.org"): self.panel.save_site({**SITE, "domain": d}, "t")
+        full, key = self.sign("wild", ["*.example.com"]); pair = {"fullchain": full, "privkey": key}; go = lambda m, p, b=None: self.req(m, "/api/certs" + p, b, ck)[:2]
+        s, r = go("POST", "/fits", pair); self.assertEqual((s, r["fits"], r["trusted"]), (200, [{"domain": "a.example.com", "own": False}, {"domain": "b.example.com", "own": False}], False)); self.assertNotIn("privkey", r)
+        two = {**pair, "domains": ["a.example.com", "b.example.com"], "note": "泛域名 <b>", "anyway": True}
+        for bad in ({**two, "domains": []}, {**two, "domains": ["a.example.com", "c.example.org"]}, {**two, "anyway": False}, {**two, "note": "x" * 101}): self.assertEqual(go("POST", "", bad)[0], 400)
+        self.assertEqual(go("POST", "", {**two, "domains": ["x.example.com"]})[0], 404); self.assertEqual(self.panel.certs.own(), {})  # nothing half done
+        self.assertEqual(go("POST", "", two), (200, {"count": 2})); rows = {r["domain"]: r for r in go("GET", "")[1]["rows"]}
+        self.assertEqual([(rows[d]["own"], rows[d]["note"]) for d in rows], [(True, "泛域名 <b>"), (True, "泛域名 <b>"), (False, "")])
+        s, got = go("GET", "/a.example.com"); self.assertEqual((s, got["names"], got["pem"], got["own"], got["count"], got["issuer"]), (200, ["*.example.com"], full, True, 1, "Test wild")); self.assertNotIn("PRIVATE", json.dumps(got)); self.assertRegex(got["sha256"], r"^([0-9A-F]{2}:){31}[0-9A-F]{2}$")
+        self.assertEqual(got["expires"], rows["a.example.com"]["expires"]); self.assertEqual(go("GET", "/c.example.org")[1]["count"], 0); self.assertEqual(go("GET", "/x.example.com")[0], 404); self.assertEqual(self.req("GET", "/api/certs/a.example.com")[0], 401)
+        self.assertEqual(go("PUT", "/a.example.com/note", {"note": "主站"})[0], 200); self.assertEqual(go("PUT", "/x.example.com/note", {"note": "1"})[0], 404); self.assertEqual(self.panel.certs.notes(), {"a.example.com": "主站", "b.example.com": "泛域名 <b>"})
+        self.panel.delete_site("a.example.com", "t"); go("PUT", "/b.example.com/note", {"note": ""}); self.assertEqual(self.panel.certs.notes(), {})
+        old = P.cdn_certs.facts(self.sign("old", ["a.example.com"], start=-120)[0]); self.assertLess(old["expires"], time.time()); self.assertEqual(P.cdn_certs.facts("x")["count"], 0)
 
     def test_nodes_end_to_end(self):
         self.panel.save_site(SITE, "t"); self.panel.dns.result = {"a.example.com": ["192.0.2.1"]}

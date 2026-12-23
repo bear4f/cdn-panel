@@ -48,8 +48,27 @@ def meet(server, client, host):
     raise ssl.SSLError("no handshake")
 
 
-def inspect(full, key, domain):
-    """-> {fullchain, privkey, names, start, expires, issuer, trusted, why}; raises ValueError with the reason in plain words"""
+def facts(full):
+    """What everybody may know about a certificate, without its key"""
+    chain = [m[0] for m in BLOCK.finditer(full or "") if "CERTIFICATE" in m[1]]
+    out = {"count": len(chain), "names": [], "start": 0, "expires": 0, "issuer": "", "serial": "", "sha256": "", "pem": "\n".join(chain) + "\n"}
+    if not chain:
+        return out
+    out["sha256"] = ":".join(re.findall("..", hashlib.sha256(ssl.PEM_cert_to_DER_cert(chain[0].strip())).hexdigest().upper()))
+    with tempfile.NamedTemporaryFile("w", suffix=".pem") as f:
+        f.write(chain[0] + "\n")
+        f.flush()
+        try:
+            got = ssl._ssl._test_decode_cert(f.name)  # the only reader in the standard library that also takes expired ones
+        except (AttributeError, ssl.SSLError, ValueError):
+            return out
+    issuer = {k: v for part in got.get("issuer", ()) for k, v in part}
+    return {**out, "names": [v for k, v in got.get("subjectAltName", ()) if k == "DNS"][:100], "serial": got.get("serialNumber", ""), "start": int(ssl.cert_time_to_seconds(got["notBefore"])),
+            "expires": int(ssl.cert_time_to_seconds(got["notAfter"])), "issuer": " ".join(issuer[k] for k in ("organizationName", "commonName") if k in issuer)[:80]}
+
+
+def inspect(full, key, domain=None):
+    """domain None: any website will do. -> {fullchain, privkey, names, start, expires, issuer, trusted, why}; raises ValueError with the reason in plain words"""
     full, key = str(full or ""), str(key or "")
     if len(full) > 40000 or len(key) > 20000:
         raise ValueError("内容太长，请确认粘贴的是证书和私钥")
@@ -91,13 +110,15 @@ def inspect(full, key, domain):
     own.check_hostname, own.verify_flags = False, own.verify_flags | ssl.VERIFY_X509_PARTIAL_CHAIN
     try:
         own.load_verify_locations(cadata=chain[0])
-        got = meet(server, own, domain)
+        got = meet(server, own, domain or "example.com")
     except ssl.SSLCertVerificationError as exc:
         raise ValueError("证书已经过期" if exc.verify_code == 10 else "证书还没有到生效时间" if exc.verify_code == 9 else "这不是网站用的证书") from None
     except (ssl.SSLError, ValueError):
         raise ValueError("读不出证书的内容") from None
     names = [v for k, v in got.get("subjectAltName", ()) if k == "DNS"]
-    if not covers(names, domain):
+    if not names:
+        raise ValueError("证书里没有写用于哪些域名，浏览器不会接受")
+    if domain and not covers(names, domain):
         raise ValueError(f"这张证书不包含 {domain}" + (f"，它用于：{'、'.join(names[:5])}" if names else ""))
     issuer = {k: v for part in got.get("issuer", ()) for k, v in part}
     out = {"fullchain": "\n".join(chain) + "\n", "privkey": keys[0] + "\n", "names": names[:50], "start": int(ssl.cert_time_to_seconds(got["notBefore"])),
@@ -105,7 +126,7 @@ def inspect(full, key, domain):
     public = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     public.load_default_certs()
     try:
-        meet(server, public, domain)
+        meet(server, public, domain or names[0].replace("*", "www"))
     except ssl.SSLError as exc:
         code = getattr(exc, "verify_code", 0)
         origin = "cloudflare" in out["issuer"].lower() and "origin" in out["issuer"].lower()
@@ -148,6 +169,16 @@ class Certs:
         self.s.run("UPDATE cert_asks SET state='bad', message='节点没有返回结果', done=? WHERE state='wait' AND ts<?", int(time.time()), late)
         return [{k: r[k] for k in ("id", "domain", "kind")} for r in self.s.all("SELECT * FROM cert_asks WHERE state='wait' ORDER BY ts, domain") if r["domain"] in names]
 
+    # ---------- notes of the administrator ----------
+    def notes(self):
+        return json.loads(self.s.get("cert_notes") or "{}")
+
+    def note(self, domain, text):
+        notes, text = self.notes(), c.clean_words(text, 100, "备注")
+        if notes.get(domain, "") != text:
+            notes.pop(domain, None)
+            self.s.set("cert_notes", json.dumps({**notes, **({domain: text} if text else {})}, ensure_ascii=False))
+
     # ---------- the page ----------
     def primary(self):
         node = self.s.one("SELECT * FROM nodes WHERE is_primary=1 AND token_hash IS NOT NULL")
@@ -159,14 +190,14 @@ class Certs:
         nodes = self.s.all("SELECT * FROM nodes WHERE token_hash IS NOT NULL ORDER BY is_primary DESC, id")
         ips, own, asks, now = {n["ip"] for n in self.s.all("SELECT ip FROM nodes")}, self.own(), {r["domain"]: r for r in self.s.all("SELECT * FROM cert_asks")}, int(time.time())
         have = [(n, json.loads(n["certs"] or "{}"), json.loads(n["cert_errors"] or "{}")) for n in nodes]
-        rows = []
+        rows, notes = [], self.notes()
         for s in self.s.sites():
             d = s["domain"]
             mine, ask = own.get(d), asks.get(d)
             info = json.loads(mine["info"]) if mine else next((certs[d] for _, certs, _ in have if d in certs), {})
             fp = mine["fp"] if mine else info.get("fp")
             found = self.p.dns.result.get(d)
-            rows.append({"domain": d, "enabled": bool(s["enabled"]), "own": bool(mine), "expires": info.get("expires") or 0, "start": info.get("start") or 0, "issuer": info.get("issuer", ""),
+            rows.append({"domain": d, "enabled": bool(s["enabled"]), "own": bool(mine), "note": notes.get(d, ""), "expires": info.get("expires") or 0, "start": info.get("start") or 0, "issuer": info.get("issuer", ""),
                          "names": info.get("names", []), "why": info.get("why", ""), "due": bool(info) and self.due(info),
                          "dns": "unknown" if found is None else "none" if not found else "ok" if self.pointed(d, ips) else "other",
                          "error": "" if mine else next((errors[d] for _, _, errors in have if d in errors), ""),
@@ -174,6 +205,38 @@ class Certs:
                          "ask": {**{k: ask[k] for k in ("kind", "ts", "state", "message", "done")}, "name": KINDS[ask["kind"]]} if ask else None})
         node, why = self.primary()
         return {"now": now, "primary": node["name"] if node else "", "blocked": why, "rows": rows}
+
+    def detail(self, domain):
+        """Never the private key: only what every visitor of the site receives anyway."""
+        self.p.site(domain)
+        row, own = self.s.one("SELECT fullchain FROM own_certs WHERE domain=?", domain), True
+        if not row:
+            row, own = self.s.one("SELECT fullchain FROM certs WHERE domain=?", domain), False
+        return {**facts(row["fullchain"] if row else ""), "own": own, "note": self.notes().get(domain, "")}
+
+    def fits(self, raw):
+        """Which of our domains a certificate can be used for."""
+        got = inspect(raw.get("fullchain"), raw.get("privkey"))
+        return {**{k: got[k] for k in ("names", "start", "expires", "issuer", "trusted", "why")},
+                "fits": [{"domain": s["domain"], "own": s["domain"] in self.own()} for s in self.s.sites() if covers(got["names"], s["domain"])]}
+
+    def spread(self, raw, actor):
+        """One certificate for several domains at once: all of them or none."""
+        domains = c.clean_list(raw.get("domains") or [], c.clean_domain, 200, "域名")
+        if not domains:
+            raise self.Error(400, "请选择用在哪些域名")
+        for d in domains:
+            self.p.site(d)
+        names = inspect(raw.get("fullchain"), raw.get("privkey"))["names"]
+        missing = [d for d in domains if not covers(names, d)]
+        if missing:
+            raise self.Error(400, f"这张证书不包含 {'、'.join(missing[:5])}")
+        text = c.clean_words(raw.get("note"), 100, "备注")
+        for d in domains:
+            self.upload(d, raw, actor)
+            if text:
+                self.note(d, text)
+        return {"count": len(domains)}
 
     def upload(self, domain, raw, actor):
         got = self.check(domain, raw)

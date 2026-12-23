@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.6.0"  # same as the VERSION file
+VERSION = "1.7.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -462,9 +462,10 @@ def list_conf(name, text):
     return "".join(out)
 
 
-def http_conf(free=(), files=None, mode=None):
+def http_conf(free=(), files=None, mode=None, graphs=(), waf=None):
     """free: addresses that never count as an attacker (our own machines, the administrator, the list on the page).
-    files: where the lists of countries and known attackers are on this machine; mode: what each list of attackers is used for."""
+    files: where the lists of countries and known attackers are on this machine; mode: what each list of attackers is used for.
+    graphs, waf: the charts drawn on the page and the settings of the request check."""
     rows = "".join(f" {n} 1;" for n in sorted({n for v in free for n in nets(clean_net(v))} - {"127.0.0.1"}))
     files, mode = files or {}, mode or {}
     include = lambda name: f" include {files[name]};" if files.get(name) else ""
@@ -477,7 +478,7 @@ map "$cdn_free$cdn_bad" $cdn_listed {{ default 0;{pick("block")} }}
 map "$cdn_free$cdn_bad" $cdn_doubt {{ default 0;{pick("check")} }}
 # Our own pages are for people: programs and embedded files get one short line instead.
 map "$request_method $http_accept" $cdn_html {{ default 0; "~^(GET|HEAD) .*text/html" 1; }}
-"""
+""" + graph_conf(graphs, waf or clean_waf())
 
 
 # Requests that name none of our sites come from scanners walking through addresses.
@@ -506,11 +507,22 @@ WAF = (
              r"|('|%27)(%20|\+)*(or|and)(%20|\+)+[^&]{1,40}(=|%3d)"),
     ("xss", r"(<|%3c)(%20|\+|/|%2f)*(script|iframe|svg|img|object|embed)([^a-z]|$)|(=|%3d)javascript(:|%3a)"
             r"|(%20|\+|%22|%27|/)on(error|load|mouseover|focus|click)(%20|\+)*(=|%3d)"),
-    ("rce", r"(php|expect|phar)(:|%3a)//|(allow_url_include|auto_prepend_file)|(base64_decode|passthru|shell_exec|phpinfo|system)(\(|%28)"
+    ("lfi", r"(=|%3d)(php|expect|phar|file|zip|glob|ogg|rar|ssh2|data)(:|%3a)(/|%2f){2}|php(:|%3a)(/|%2f){2}(input|filter)|(=|%3d)data(:|%3a)text(/|%2f)[a-z-]+(;|%3b|,|%2c)"),
+    # http addresses in parameters are common in honest links, so only what an attacker is after counts: the data of a cloud machine and odd protocols
+    ("ssrf", r"(=|%3d)https?(:|%3a)(/|%2f){2}([^/?&]*(@|%40))?(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200|0x[0-9a-f]{8}|0\.0\.0\.0)"
+             r"|(=|%3d)(gopher|dict|ldaps?|tftp|jar|netdoc)(:|%3a)(/|%2f)?"),
+    ("crlf", r"^[^?]*(%0d|%0a)|(%0d|%0a|%250d|%250a|%e5%98%8a|%e5%98%8d)(%20|\+|%09)*(set-cookie|location|content-(type|length|security-policy)|transfer-encoding|refresh|x-[a-z-]{2,30})(%20)*(:|%3a)"),
+    ("upload", r"^[^?]*/(uploads?|upfiles?|userfiles|attachments?|avatars?)/([^?]*/)?[^/?]*\.(php[0-9]?|phtml|phar|jspx?|aspx?|ashx|cgi|pl|sh)([/?.]|%00|$)"
+               r"|^[^?]*\.(php|jsp|aspx?)(\.|%00|;|%3b)[^/?]*(jpe?g|png|gif|txt)(\?|$)"),
+    ("xxe", r"(<|%3c)(!|%21)(entity|doctype[^&]*(\[|%5b))"),
+    ("rce", r"(expect|phar)(:|%3a)//|(allow_url_include|auto_prepend_file)|(base64_decode|passthru|shell_exec|phpinfo|system)(\(|%28)"
             r"|(\$|%24)(\{|%7b)jndi|/vendor/phpunit/|invokefunction|(;|%3b|\||%7c|`|%60)(%20|\+)*(wget|curl|bash|nc)(%20|\+)"),
 )
 WAF_NAMES = {"file": ("探测敏感文件", "/.env、/.git、数据库备份、wp-config 副本等"), "path": ("目录穿越", "用 ../ 读取网站以外的文件"),
-             "sqli": ("SQL 注入", "网址里带数据库查询语句"), "xss": ("脚本注入", "网址里带 <script> 等代码"), "rce": ("远程执行", "想让服务器执行命令，如 jndi、phpinfo")}
+             "sqli": ("SQL 注入", "网址里带数据库查询语句"), "xss": ("脚本注入（XSS）", "网址里带 <script> 等代码"),
+             "lfi": ("文件包含（LFI / RFI）", "用 php://、file://、data:// 让网站读取或执行别的文件"), "ssrf": ("借服务器访问内网（SSRF）", "让网站去取云主机的内部数据，或用 gopher://、dict:// 等协议"),
+             "crlf": ("换行注入（CRLF）", "用 %0d%0a 往回答里塞进别的头"), "upload": ("运行上传的程序", "访问上传目录里的 .php、.jsp 等文件，或 .php.jpg 这类伪装"),
+             "xxe": ("外部实体（XXE）", "网址参数里带 <!ENTITY 等 XML 声明；放在提交内容里的看不到"), "rce": ("远程执行", "想让服务器执行命令，如 jndi、phpinfo")}
 SCANNERS = ("sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "acunetix", "nessus", "wpscan", "dirbuster", "gobuster", "dirsearch", "hydra")
 
 
@@ -545,6 +557,187 @@ def clean_waf(raw=None, strict=True):
         if strict:
             raise
         return {"off": [], "own": [], "scan": None}
+
+
+# ---------- rules drawn on the canvas ----------
+# A chart starts at one point and follows the lines. Every step has up to two exits; an exit without a line lets the request through.
+GRAPH_MODES = ("off", "log", "block")
+STEPS = {  # kind: (name, exits)
+    "start": ("开始", ("yes",)), "ip": ("IP 匹配", ("yes", "no")), "geo": ("国家和地区", ("yes", "no")), "ua": ("浏览器标识", ("yes", "no")), "path": ("网址路径", ("yes", "no")),
+    "bad": ("恶意 IP 名单", ("yes", "no")), "waf": ("安全防护", ("yes", "no")), "check": ("浏览器验证", ("yes",)), "block": ("阻止", ())}
+METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+MOST_GRAPHS, MOST_STEPS = 10, 40  # nginx follows at most 100 variables that lead to one another
+
+
+def clean_step(raw, strict=True):
+    """strict: nothing may be missing, because this chart is about to be used."""
+    kind = raw.get("type")
+    if kind not in STEPS:
+        raise ValueError("画布里有不认识的节点")
+    step = {"id": clean_int(raw.get("id"), 1, 999, "节点编号"), "type": kind, "name": clean_words(raw.get("name"), 30, "节点名称") or STEPS[kind][0],
+            "x": clean_int(raw.get("x", 0), -20000, 20000, "节点位置"), "y": clean_int(raw.get("y", 0), -20000, 20000, "节点位置")}
+    step |= {k: clean_int(raw.get(k) or 0, 0, 999, "连线") for k in STEPS[kind][1]}
+
+    def need(ok, text):
+        if strict and not ok:
+            raise ValueError(f"节点“{step['name']}”{text}")
+    try:
+        if kind == "ip":
+            step["ips"] = clean_list(raw.get("ips") or [], clean_net, 500, "IP")
+            need(step["ips"], "还没有填写 IP")
+        elif kind == "geo":
+            step["countries"] = clean_list(raw.get("countries") or [], clean_country, 250, "国家和地区")
+            need(step["countries"], "还没有选择国家或地区")
+        elif kind == "ua":
+            step["words"] = clean_list(raw.get("words") or [], lambda v: clean_text(v, "关键词"), 100, "关键词")
+            if any(len(v.replace("*", "")) < 3 or v.count("*") > 3 for v in step["words"]):
+                raise ValueError("关键词至少 3 个字符，最多用 3 个 *，否则容易误拦")
+            step["empty"] = clean_bool(raw.get("empty") in (True, 1, "1", "true"))
+            need(step["words"] or step["empty"], "还没有填写关键词")
+        elif kind == "path":
+            step["paths"] = clean_list(raw.get("paths") or [], clean_path, 50, "路径")
+            given = raw.get("methods") or []
+            if not isinstance(given, list) or not all(isinstance(m, str) for m in given) or not set(given) <= set(METHODS):
+                raise ValueError("请求方法不对")
+            step["methods"] = [m for m in METHODS if m in given]
+            need(step["paths"] or step["methods"], "还没有填写路径或请求方法")
+        elif kind in ("bad", "waf"):
+            have, given = ("drop", "ipsum") if kind == "bad" else (*WAF_NAMES, "scan"), raw.get("kinds") or []
+            if not isinstance(given, list) or not all(isinstance(m, str) for m in given) or strict and not set(given) <= set(have):
+                raise ValueError("选项不存在")
+            step["kinds"] = [k for k in have if k in given]
+            need(step["kinds"], "至少要打开一项")
+    except ValueError as exc:
+        raise exc if str(exc).startswith("节点“") else ValueError(f"节点“{step['name']}”：{exc}") from None
+    return step
+
+
+# pages of these kinds never show the browser check; the same words as in _needs
+NO_CHECK = re.compile(rf"\.({STATIC_EXT[1:-1]}|txt|xml|json|map|mp4|mp3|pdf|zip)$|^/([^/]+/)?(api|wp-json|feed|emby|\.well-known)(/|$)", re.I)
+
+
+def plain_path(uri):
+    """What nginx calls $uri: without the query, decoded, with .. and double slashes resolved."""
+    out = []
+    for part in unquote(uri.split("?")[0]).split("/")[1:]:
+        if part == "..":
+            out = out[:-1]
+        elif part not in ("", "."):
+            out.append(part)
+    return "/" + "/".join(out) + ("/" if out and re.search(r"/\.{0,2}$", unquote(uri.split("?")[0])) else "")
+
+
+def reached(graph):
+    """Steps a request can really come to, each before the ones it leads to; ValueError when the lines run in a circle."""
+    by, done, busy = {n["id"]: n for n in graph["nodes"]}, [], set()
+
+    def walk(i):
+        if i in busy:
+            raise ValueError("连线绕成了一个圈，请求会永远走不完")
+        if i and by[i] not in done:
+            busy.add(i)
+            for k in reversed(STEPS[by[i]["type"]][1]):
+                walk(by[i][k])
+            busy.discard(i)
+            done.append(by[i])
+    for n in graph["nodes"]:  # a circle nobody comes to is still a mistake
+        walk(n["id"])
+    done.clear()
+    walk(next(n["id"] for n in graph["nodes"] if n["type"] == "start"))
+    return done[::-1]
+
+
+def clean_graph(raw):
+    if not isinstance(raw, dict) or raw.get("mode", "off") not in GRAPH_MODES:
+        raise ValueError("规则流程的格式不对")
+    graph = {"id": clean_int(raw.get("id"), 1, 9999, "规则流程编号"), "name": clean_words(raw.get("name"), 30, "名称") or "规则流程", "mode": raw.get("mode", "off"),
+             "all": clean_bool(raw.get("all", False)), "sites": clean_list(raw.get("sites") or [], clean_domain, 1000, "域名")}
+    nodes = raw.get("nodes")
+    if not isinstance(nodes, list) or not all(isinstance(n, dict) for n in nodes) or len(nodes) > MOST_STEPS:
+        raise ValueError(f"一个流程最多 {MOST_STEPS} 个节点")
+    draft = [clean_step(n, strict=False) for n in nodes]
+    ids = {n["id"]: n["type"] for n in draft}
+    if len(ids) != len(draft) or [n["type"] for n in draft].count("start") != 1:
+        raise ValueError("流程里要有且只有一个“开始”")
+    for n in draft:
+        for k in STEPS[n["type"]][1]:
+            if n[k] and ids.get(n[k], "start") == "start":
+                raise ValueError(f"节点“{n['name']}”连到了不存在的地方")
+    used = {n["id"] for n in reached({"nodes": draft})}
+    # what no line leads to does nothing, so it may stay unfinished
+    return {**graph, "nodes": [clean_step(n, strict=graph["mode"] != "off" and n["id"] in used) for n in nodes]}
+
+
+def clean_graphs(raw, strict=True):
+    """Not strict: a chart this program cannot read is left out, the others still work."""
+    if not isinstance(raw, list) or len(raw) > MOST_GRAPHS:
+        if strict:
+            raise ValueError(f"最多 {MOST_GRAPHS} 个规则流程")
+        raw = raw[:MOST_GRAPHS] if isinstance(raw, list) else []
+    out = []
+    for g in raw:
+        try:
+            out.append(clean_graph(g))
+        except (ValueError, TypeError, AttributeError):
+            if strict:
+                raise
+    if len({g["id"] for g in out}) != len(out):
+        raise ValueError("规则流程的编号重复")
+    return out
+
+
+def graph_conf(graphs, waf):
+    """What each step asks about a request: the same for all sites, so it is written once. -> $cdn_t<chart>_<step> is 1 or 0"""
+    out = []
+    for g in graphs:
+        for n in reached(g) if g["mode"] != "off" else []:
+            var, kind, rows = f"$cdn_t{g['id']}_{n['id']}", n["type"], ["default 0"]
+            source = {"ip": "geo ", "geo": "map $cdn_cc ", "ua": "map $http_user_agent ", "path": 'map "$request_method:$uri" ', "bad": "map $cdn_bad "}.get(kind)
+            if kind == "ip":
+                rows += [f"{x} 1" for x in sorted({x for v in n["ips"] for x in nets(v)})]
+            elif kind == "geo":
+                rows += [f"{cc} 1" for cc in n["countries"]]
+            elif kind == "ua":
+                rows += [f'"" {int(n["empty"])}'] + [f'"~*{".*".join(re.escape(p) for p in v.split("*"))}" 1' for v in n["words"]]
+            elif kind == "path":
+                rows += [f'"(?s)^({"|".join(n["methods"]) or "[^:]+"}):{wildcard(p)[5:]}" 1'.replace('"', '"~', 1) for p in n["paths"] or ["/*"]]
+            elif kind == "bad":
+                rows += [f"{k} 1" for k, names in LIST_KINDS.items() if set(names) & set(n["kinds"])]
+            elif kind == "waf":
+                found, tools = [f'"~*{p}" 1' for k, p in WAF if k in n["kinds"]], (SCANNERS if waf["scan"] is None else waf["scan"]) if "scan" in n["kinds"] else ()
+                source = "map $request_uri "
+                if tools:
+                    if found:
+                        out.append(f"{source}{var}u {{ {'; '.join(rows + found)}; }}")
+                        rows = [f"default {var}u"]
+                    source, found = "map $http_user_agent ", [f'"~*({"|".join(map(re.escape, tools))})" 1']
+                rows += found
+            else:
+                continue
+            out.append(f"{source}{var} {{ {'; '.join(rows)}; }}")
+    return "".join(x + "\n" for x in out)
+
+
+def _graph(g, uid, skip, needs):
+    """Follow the lines backwards: what a step leads to is known before the step itself. -> (maps, variable holding "", ck or flow-<chart>-<step>)"""
+    out, ends = [], {0: '""'}
+    for n in reached(g)[::-1]:
+        kind, var = n["type"], f"$cdn_f{g['id']}_{n['id']}_{uid}"
+        if kind == "block":
+            ends[n["id"]] = f'"flow-{g["id"]}-{n["id"]}"'
+        elif kind == "start" or kind == "check" and not needs:
+            ends[n["id"]] = ends[n["yes"]]
+        elif kind == "check":
+            out.append(f"map {needs} {var} {{ default {ends[n['yes']]}; 1 " + ("ck" if g["mode"] == "block" else f'"flow-{g["id"]}-{n["id"]}"') + "; }")
+            ends[n["id"]] = var
+        else:
+            test = f"$cdn_t{g['id']}_{n['id']}"
+            source, no = (f'"{skip}{test}"', "01") if skip and kind == "waf" else (test, "1")
+            out.append(f"map {source} {var} {{ default {ends[n['no']]}; {no} {ends[n['yes']]}; }}")
+            ends[n["id"]] = var
+    var = f"$cdn_f{g['id']}_{uid}"  # our own machines and the administrator never get stuck in here
+    out.append(f'map $cdn_free {var} {{ default {ends[next(n["id"] for n in g["nodes"] if n["type"] == "start")]}; 1 ""; }}')
+    return out, var
 
 
 def ident(domain):
@@ -657,22 +850,29 @@ def _guard(uid, allow, level, tuned):
     return "\n".join(out), server
 
 
+APP = 'map "$http_authorization$http_x_emby_authorization$http_x_emby_token" $cdn_app_{} {{ default 1; "" 0; }}'
+
+
+def _needs(name, uid, allow, some, token):
+    """1 for a page that is opened without a passed browser check. Programs calling an interface cannot run a script, so they never count."""
+    # braces: without them a following 0 would become part of the name
+    return (f'map "$cdn_free{allow}${{cdn_app_{uid}}}{some}:$request_method:$http_upgrade|$cookie_cdn_ck|$uri" {name} {{\n    default 0;\n'
+            f'    "~^0000:[A-Z]+:[^|]*\\|{token}\\|" 0;\n    "~*\\.({STATIC_EXT[1:-1]}|txt|xml|json|map|mp4|mp3|pdf|zip)$" 0;\n'
+            '    "~*^0000:GET:[^|]*\\|[^|]*\\|/([^/]+/)?(api|wp-json|feed|emby|\\.well-known)(/|$)" 0;\n    "~*^0000:GET:websocket\\|" 0;\n    "~^0000:(GET|HEAD):" 1;\n}')
+
+
 def _check(uid, allow, always, wants, token):
     """Ask for the browser check: always, or only when one of `wants` is 1. -> (http-level text, server-level text, variable)"""
     out, some = [], "0"
     if not always:
         some = f"$cdn_calm_{uid}"
         out.append(f'map "{"".join(wants)}" {some} {{ default 1; ~1 0; }}')
-    # Only pages are checked. Programs calling an interface cannot run a script, so those paths keep just the limits.
-    out.append(f'map "$http_authorization$http_x_emby_authorization$http_x_emby_token" $cdn_app_{uid} {{ default 1; "" 0; }}')
-    out.append(f'map "$cdn_free{allow}$cdn_app_{uid}{some}:$request_method:$http_upgrade|$cookie_cdn_ck|$uri" $cdn_ck_{uid} {{\n    default 0;\n'
-               f'    "~^0000:[A-Z]+:[^|]*\\|{token}\\|" 0;\n    "~*\\.({STATIC_EXT[1:-1]}|txt|xml|json|map|mp4|mp3|pdf|zip)$" 0;\n'
-               '    "~*^0000:GET:[^|]*\\|[^|]*\\|/([^/]+/)?(api|wp-json|feed|emby|\\.well-known)(/|$)" 0;\n    "~*^0000:GET:websocket\\|" 0;\n    "~^0000:(GET|HEAD):" 1;\n}')
+    out.append(_needs(f"$cdn_ck_{uid}", uid, allow, some, token))
     # 597 and 598 exist only inside nginx, so an answer of the origin can never lead to these pages
     return "\n".join(out), f"    error_page 597 = @cdn_check;\n    if ($cdn_ck_{uid}) {{ return 597; }}\n", f"$cdn_ck_{uid}"
 
 
-def _guards(site, uid, level, token, tuned, waf):
+def _guards(site, uid, level, token, tuned, waf, graphs=()):
     """http-level maps -> $cdn_act_<uid> says why a request is suspicious, $cdn_deny_<uid> whether to refuse it."""
     o, out = site["options"], []
 
@@ -708,6 +908,7 @@ def _guards(site, uid, level, token, tuned, waf):
         reason(add("map", f'"{media}{ref}" ', "cdn_hot", ["default 0", '"11" 1']), "hotlink")
     if o["xmlrpc_off"]:
         reason(add("map", "$uri ", "cdn_rpc", ["default 0", r'"~*/xmlrpc\.php(/|$)" 1']), "xmlrpc")
+    both, needs = "", ""
     if o["waf"] != "off":  # stays last: its value may be empty
         # own rules come first. `mine` is refused on every site, `own` follows the site's setting like the built-in classes
         own = lambda where: [f'"~*{".*".join(re.escape(p) for p in x["text"].split("*"))}" {"mine" if x["deny"] else "own"}'
@@ -717,9 +918,31 @@ def _guards(site, uid, level, token, tuned, waf):
         both = add("map", "$http_user_agent ", "cdn_scan", [f"default {bad}"] + own("ua") + ([f'"~*({"|".join(map(re.escape, tools))})" scan'] if tools else []))
         if o["waf_skip"]:
             both = add("map", "$uri ", "cdn_waf", [f"default {both}"] + [f'"~{wildcard(p)}" ""' for p in o["waf_skip"]])
-        reason(both, None)
+        if not graphs:
+            reason(both, None)
+    if graphs:
+        # what a chart refuses comes first, then the request check, then charts that only take notes: a note must never hide a refusal
+        asks = any(n["type"] == "check" for g in graphs for n in reached(g))
+        needs = asks and token and f"$cdn_fk_{uid}"
+        skip = add("map", "$uri ", "cdn_fs", ["default 0"] + [f'"~{wildcard(p)}" 1' for p in o["waf_skip"]]) if o["waf_skip"] else ""
+        if needs:
+            out.append(APP.format(uid))
+            out.append(_needs(needs, uid, allow, "0", token))
+        last = add("map", f"{both} ", "cdn_fw", [f'default "waf-{both}"', '"" ""']) if both else '""'
+        for i, g in enumerate(sorted(graphs, key=lambda g: g["mode"] == "block")):
+            maps, var = _graph(g, uid, skip, needs)
+            out.extend(maps)
+            if g["mode"] == "log":
+                last = add("map", f"{last} ", f"cdn_fl{i}", [f"default {last}", f'"" {var}']) if last != '""' else var
+            else:
+                last = add("map", f"{var} ", f"cdn_fl{i}", [f"default {var}", f'"" {last}', f"ck {last}"])
+                if needs and any(n["type"] == "check" for n in reached(g)):
+                    wants.append(add("map", f"{var} ", f"cdn_fc{i}", ["default 0", "ck 1"]))
+        reasons.append(f'"~^0{":0" * (len(parts) - 1)}:.+" "{last}"')
+        parts.append(last)
     act = add("map", '"' + ":".join(parts) + '" ', "cdn_act", reasons)
-    deny = add("map", f"{act} ", "cdn_deny", ["default 1", '"" 0'] + (['"~^waf" 0', '"waf-mine" 1'] if o["waf"] == "log" else []))
+    deny = add("map", f"{act} ", "cdn_deny", ["default 1", '"" 0'] + (['"~^waf" 0', '"waf-mine" 1'] if o["waf"] == "log" else []) +
+               [f'"~^flow-({"|".join(str(g["id"]) for g in graphs if g["mode"] == "log")})-" 0'] * any(g["mode"] == "log" for g in graphs))
     limits, conns, check = [], [], None
     if level != "off":
         text, server = _guard(uid, allow, level, tuned)
@@ -751,6 +974,8 @@ def _guards(site, uid, level, token, tuned, waf):
         limits.append(f"    if ({shut}) {{ return 598; }}\n")
     always = level == "strict" and tuned["strict"]["check"]
     if token and (always or wants):
+        if not needs:
+            out.append(APP.format(uid))
         text, server, check = _check(uid, allow, always, wants, token)
         out.append(text)
         limits.append(server)
@@ -826,8 +1051,9 @@ CONNECTION = """    client_header_timeout 15s;
 """ + "".join(f"    set_real_ip_from {n};\n" for n in CLOUDFLARE) + "    real_ip_header CF-Connecting-IP;\n"
 
 
-def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", now=None, attack=False, stop="", secret="", tuned=None, waf=None):
-    """attack: tighten this site for now; stop: serve nothing but a short notice, to keep the machine's traffic allowance."""
+def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", now=None, attack=False, stop="", secret="", tuned=None, waf=None, graphs=()):
+    """attack: tighten this site for now; stop: serve nothing but a short notice, to keep the machine's traffic allowance.
+    graphs: all charts drawn on the page; http_conf must have been given the same ones."""
     site = clean_site(raw)
     domain, scheme, o = site["domain"], site["origin_scheme"], site["options"]
     uid = ident(domain)
@@ -860,7 +1086,8 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
 }}
 """)
         return "\n".join(out)
-    maps, act, deny, limits, check = _guards(site, uid, level, token, tuned or tune(), waf or clean_waf())
+    maps, act, deny, limits, check = _guards(site, uid, level, token, tuned or tune(), waf or clean_waf(),
+                                              [g for g in graphs if g["mode"] != "off" and (g["all"] or domain in g["sites"])])
     out.append(f"upstream {name} {{ {servers} keepalive 32; keepalive_timeout 300s; }}\n")
     out.append(maps + "\n" + _log_format(uid, act) + "\n")
     out.append(_tls_head(domain, cert_dir) + CONNECTION + f"""    client_max_body_size {site['max_upload_mb']}m;

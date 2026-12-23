@@ -100,7 +100,7 @@ class Country:
 class Lists(threading.Thread):
     def __init__(self, store):
         super().__init__(daemon=True)
-        self.force = False
+        self.force, self.asked = False, lambda: set()  # asked: lists that something else than the modes below needs
         self.s, self.lock, self.wake = store, threading.Lock(), threading.Event()
         self.dir = os.path.join(os.path.dirname(os.path.abspath(store.path)), "lists")
         self.packed, self.hash, self.country, self.bad = {}, {}, Country(), {}
@@ -166,7 +166,7 @@ class Lists(threading.Thread):
         """Fetch what is old. Each source fails on its own."""
         with self.lock:
             modes = self.modes()
-            jobs = [("country", COUNTRY, WEEK)] + [(k, v[2], v[3]) for k, v in BAD.items() if modes[k] != "off"]
+            jobs = [("country", COUNTRY, WEEK)] + [(k, v[2], v[3]) for k, v in BAD.items() if modes[k] != "off" or k in self.asked()]
             for name, url, every in jobs:
                 if not self.due(name, every) and not (force and time.time() - (self.state.get(name) or {}).get("tried", 0) > 60):
                     continue
@@ -234,11 +234,11 @@ class Lists(threading.Thread):
         on = [BAD[k][0] for k, nets in self.bad.items() if any(net.supernet(new_prefix=p) in nets for p in range(8, 33))]
         return {"ip": ip, "cc": self.country.find(ip), "on": on}
 
-    def for_node(self, countries):
-        """What a node should have right now; countries: whether any site asks for the country."""
+    def for_node(self, countries, bad=False):
+        """What a node should have right now; countries: whether any site asks for the country; bad: whether a chart asks for the attackers."""
         modes = self.modes()
         return {"country": self.hash.get("country") if countries else None, "mode": modes,
-                "bad": self.hash.get("bad") if any(v != "off" for v in modes.values()) else None}
+                "bad": self.hash.get("bad") if bad or any(v != "off" for v in modes.values()) else None}
 
 
 def clean_modes(raw):

@@ -412,7 +412,7 @@ function pageSites(d) {
       : h('section', { class: 'card empty' }, h('span', { class: 'tile big' }, icon('globe')), h('b', {}, '还没有域名'), '添加后，节点会自动取走配置')];
 }
 const TABS = { '': '概览', stats: '访问分析', logs: '访问日志', cache: '缓存', security: '安全', rules: '规则', pages: '错误页与维护', origin: '源站与网络' };
-const ACT = { country: '国家和地区', badip: '恶意 IP 名单', ip: 'IP 黑名单', ua: '标识黑名单', hotlink: '防盗链', rate: '限速', rule: '页面规则', 'waf-file': '探测敏感文件', 'waf-path': '目录穿越', 'waf-sqli': 'SQL 注入', 'waf-xss': '脚本注入', 'waf-rce': '远程执行', 'waf-scan': '扫描工具', 'waf-own': '自定义规则', 'waf-mine': '自定义规则', check: '浏览器验证', xmlrpc: '登录保护', stop: '流量到上限' };
+const ACT = { country: '国家和地区', badip: '恶意 IP 名单', ip: 'IP 黑名单', ua: '标识黑名单', hotlink: '防盗链', rate: '限速', rule: '页面规则', 'waf-file': '探测敏感文件', 'waf-path': '目录穿越', 'waf-sqli': 'SQL 注入', 'waf-xss': '脚本注入', 'waf-rce': '远程执行', 'waf-lfi': '文件包含', 'waf-ssrf': '内网探测', 'waf-crlf': '换行注入', 'waf-upload': '执行上传的文件', 'waf-xxe': 'XML 注入', 'waf-scan': '扫描工具', 'waf-own': '自定义规则', 'waf-mine': '自定义规则', check: '浏览器验证', xmlrpc: '登录保护', stop: '流量到上限' };
 const TTL = { 0: '由源站决定', 3600: '1 小时', 14400: '4 小时', 86400: '1 天', 604800: '7 天', 2592000: '30 天' };
 const LOGIN = { 0: '不限制', 3: '3 次', 5: '5 次（推荐）', 10: '10 次', 20: '20 次' };
 const area = (name, list, holder) => h('textarea', { name, rows: Math.min(8, Math.max(3, list.length + 1)), defaultValue: list.join('\n'), placeholder: holder, spellcheck: false });
@@ -490,7 +490,7 @@ function rank(title, sub, rows, name = r => r.k, act) {
 }
 async function siteStats(x) {
   const r = await api(`sites/${x.domain}/stats?range=${state.sr}`), names = ['访客', '爬虫和程序'], sum = k => r.series.reduce((n, i) => n + i[k], 0);
-  const act = k => { const [a, b] = k.split('|'); return (ACT[a] || a) + (b === '1' ? '（已拦截）' : '（仅记录）'); };
+  const act = k => { const [a, b] = k.split('|'); return actText(a, r.graphs) + (b === '1' ? '（已拦截）' : '（仅记录）'); };
   return [h('div', { class: 'row bar0' }, h('p', { class: 'small muted' }, r.since ? `根据访问日志统计，从 ${cn(r.since, { ...md, ...hm })} 开始有数据，日志保留 ${r.keep_days} 天` : '还没有访问日志'), h('div', { class: 'actions' }, seg2(state.sr, { '24h': '24 小时', '7d': '7 天' }, v => { state.sr = v; render(); }, '时间范围'), h('button', { class: 'btn', onclick: () => render() }, '刷新'))),
     h('div', { class: 'grid g4' }, stat('访客', 'user', count('uv', r.uv, num), '按 IP 和浏览器区分'), stat('网页浏览', 'pulse', count('pv', r.pv, num), '不含爬虫、图片和接口', 'violet'), stat('正在访问', 'up', count('online', r.online, num), '最近 5 分钟', 'green'), stat('拦截', 'shield', count('blocked', r.blocked, num), `另有 ${num(r.logged)} 次可疑请求仅记录`, 'orange')),
     h('div', { class: 'stack' }, h('section', { class: 'card' }, h('h2', {}, '每小时请求'), h('p', { class: 'small muted' }, '北京时间'), h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'k1' }), names[0] + ' ', h('b', {}, num(sum('a')))), h('span', {}, h('i', { class: 'k2' }), names[1] + ' ', h('b', {}, num(sum('b'))))),
@@ -502,18 +502,19 @@ async function siteStats(x) {
 const LOGCOLS = ['时间', '来源 IP', '地区', '请求', '状态', '缓存', '耗时', '大小', '处理'];
 async function siteLogs(x) {
   const codes = (await api('lists')).country.codes, q = state.log, out = h('section', { class: 'card flush' }), auto = h('input', { type: 'checkbox', checked: false }), more = h('div', { class: 'cardfoot pad' });
-  const act = r => r.act ? tag(r.blocked ? 'bad' : 'warn', r.blocked ? 'x' : 'warn', (ACT[r.act] || r.act) + (r.blocked ? '' : '（记录）')) : r.bot ? h('span', { class: 'small muted' }, '程序') : '';
+  const act = r => r.act ? tag(r.blocked ? 'bad' : 'warn', r.blocked ? 'x' : 'warn', actText(r.act, names) + (r.blocked ? '' : '（记录）')) : r.bot ? h('span', { class: 'small muted' }, '程序') : '';
   const detail = r => { const line = (k, v) => h('div', { class: 'row' }, h('span', { class: 'muted' }, k), h('span', { class: 'mono right wrap' }, v || '—'));
     const dl = dialog('请求详情', line('时间', cn(r.ts, { ...ymd, ...hm, second: '2-digit' })), line('IP', r.ip), line('国家和地区', cname(r.cc)), line('请求', `${r.method} ${r.path}${r.query ? '?' + r.query : ''}`), line('状态码', String(r.status)), line('来源网页', r.ref), line('浏览器标识', r.ua), line('协议', r.proto), line('节点', r.node_name), line('编号', String(r.id)),
       h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => { dl.close(); banIp(x, r.ip, 'ip_allow'); } }, '加入白名单'), h('button', { class: 'btn danger', onclick: () => { dl.close(); banIp(x, r.ip, 'ip_deny'); } }, '拉黑 IP'), h('button', { class: 'btn pri', onclick: () => dl.close() }, '关闭'))); };
   const get = skip => api(`sites/${x.domain}/logs?` + new URLSearchParams({ ...Object.fromEntries(Object.entries(q).filter(([, v]) => v)), skip }));
   const row = r => h('tr', {}, h('td', {}, h('button', { class: 'link', onclick: () => detail(r) }, cn(r.ts, { ...md, ...hm, second: '2-digit' }))), h('td', { class: 'mono' }, r.ip), h('td', { class: 'small' }, cname(r.cc)), h('td', { class: 'mono req', title: r.path }, `${r.method} ${r.path}${r.query ? '?' + r.query : ''}`), h('td', { class: r.status >= 500 ? 'strong e5' : r.status >= 400 ? 'strong' : '' }, String(r.status)), h('td', { class: 'small' }, r.cache || '—'), h('td', { class: 'n' }, r.ms + ' ms'), h('td', { class: 'n' }, bytes(r.bytes)), h('td', {}, act(r)));
-  let skip = 0, body, turn = 0;
+  let skip = 0, body, turn = 0, names = {};
   const load = async add => {
     const me = ++turn;
     try {
       const r = await get(skip = add ? skip + 100 : 0);
       if (me !== turn) return;
+      names = r.graphs;
       if (!add) { body = h('tbody', {}); out.replaceChildren(r.rows.length ? h('div', { class: 'scroll' }, h('table', { class: 'log' }, h('thead', {}, h('tr', {}, LOGCOLS.map((c, i) => h('th', { class: i === 6 || i === 7 ? 'n' : '' }, c)))), body)) : h('div', { class: 'empty' }, h('b', {}, '没有符合条件的记录'), '可以放宽时间或筛选条件'), more); }
       body.append(...r.rows.map(row));
       more.replaceChildren(h('span', { class: 'small muted' }, `已显示 ${body.childElementCount} 条`), r.more ? h('button', { class: 'btn', onclick: () => load(true) }, '再显示 100 条') : '');
@@ -523,7 +524,7 @@ async function siteLogs(x) {
     const b = e.currentTarget, rows = []; b.disabled = true;
     try { for (let i = 0; i < 5000; i += 100) { const r = await get(i); rows.push(...r.rows); if (!r.more) break; }
       const safe = v => { v = String(v ?? ''); if (/^[=+\-@\t]/.test(v)) v = "'" + v; return '"' + v.replaceAll('"', '""') + '"'; };
-      const text = '\ufeff' + [['时间', '节点', 'IP', '国家和地区', '方法', '路径', '参数', '状态码', '字节', '毫秒', '缓存', '来源网页', '浏览器标识', '处理', '是否拦截'], ...rows.map(r => [cn(r.ts, { ...ymd, ...hm, second: '2-digit' }), r.node_name, r.ip, cname(r.cc), r.method, r.path, r.query, r.status, r.bytes, r.ms, r.cache, r.ref, r.ua, ACT[r.act] || r.act, r.blocked ? '是' : ''])].map(l => l.map(safe).join(',')).join('\r\n');
+      const text = '\ufeff' + [['时间', '节点', 'IP', '国家和地区', '方法', '路径', '参数', '状态码', '字节', '毫秒', '缓存', '来源网页', '浏览器标识', '处理', '是否拦截'], ...rows.map(r => [cn(r.ts, { ...ymd, ...hm, second: '2-digit' }), r.node_name, r.ip, cname(r.cc), r.method, r.path, r.query, r.status, r.bytes, r.ms, r.cache, r.ref, r.ua, actText(r.act, names), r.blocked ? '是' : ''])].map(l => l.map(safe).join(',')).join('\r\n');
       const url = URL.createObjectURL(new Blob([text], { type: 'text/csv' })); h('a', { href: url, download: `${x.domain}-访问日志.csv` }).click(); setTimeout(() => URL.revokeObjectURL(url), 5000); toast(`已导出 ${rows.length} 条`);
     } catch (err) { toast(err.message, true); }
     b.disabled = false;
@@ -562,6 +563,7 @@ const FLOW = [ // key, name, which records count, the card with its settings, wh
   ['ua', '浏览器标识', ['ua'], '浏览器标识黑名单', o => o.ua_deny.length ? ['on', `${o.ua_deny.length} 条`] : ['off', '没有设置']],
   ['hotlink', '防盗链', ['hotlink'], '防盗链', o => o.hotlink ? ['on', '开启'] : ['off', '关闭']],
   ['login', '登录保护', ['xmlrpc'], 'WordPress 登录保护', o => o.xmlrpc_off || o.login_limit ? ['on', '开启'] : ['off', '关闭']],
+  ['graph', '规则画布', ['flow-'], '', (o, f) => { const on = f.graphs.filter(g => g.mode === 'block').length, log = f.graphs.length - on; return !f.graphs.length ? ['off', '没有使用'] : [on ? 'on' : 'log', [on && `${on} 个生效`, log && `${log} 个只记录`].filter(Boolean).join(' · ')]; }],
   ['waf', 'WAF 防火墙', ['waf-'], 'WAF 防火墙', o => ({ block: ['on', '拦截'], log: ['log', '只记录'], off: ['off', '关闭'] })[o.waf]],
   ['maint', '维护模式', null, '', o => o.maint ? ['log', '维护中'] : ['off', '关闭']],
   ['check', '浏览器验证', ['check'], '防刷', (o, f) => o.guard === 'strict' && f.guard ? ['on', '一直开启'] : o.geo_mode !== 'off' && o.geo_act === 'check' || o.lists && Object.values(f.lists).includes('check') ? ['on', '可疑访客'] : o.guard === 'auto' && f.guard ? ['on', '被刷时开启'] : ['off', '关闭']],
@@ -586,10 +588,11 @@ function flowCard(d, one) {
     const cells = FLOW.map(([k, name, acts, title, look], i) => {
       const got = Object.entries(f.acts).filter(([a]) => acts?.some(p => p.endsWith('-') ? a.startsWith(p) : a === p)), n = got.reduce((s, [, v]) => s + v.n, 0), seen = got.reduce((s, [, v]) => s + v.seen, 0);
       const all = sites.map(s => [s, ...look(s.options, f)]), on = all.filter(a => a[1] !== 'off'), log = all.filter(a => a[1] === 'log').length;
-      const [kind, text] = x || k === 'ban' ? all[0]?.slice(1) || ['off', '—'] : !on.length ? ['off', '都没有开启'] : [on.length === log ? 'log' : 'on', k === 'waf' ? [on.length - log && `拦截 ${on.length - log}`, log && `只记录 ${log}`].filter(Boolean).join(' · ') : on.length === all.length ? '全部域名' : `${on.length} / ${all.length} 个域名`];
+      const [kind, text] = x || ['ban', 'graph'].includes(k) ? all[0]?.slice(1) || ['off', '—'] : !on.length ? ['off', '都没有开启'] : [on.length === log ? 'log' : 'on', k === 'waf' ? [on.length - log && `拦截 ${on.length - log}`, log && `只记录 ${log}`].filter(Boolean).join(' · ') : on.length === all.length ? '全部域名' : `${on.length} / ${all.length} 个域名`];
       const what = k === 'ban' ? f.bans && `封了 ${num(f.bans)} 个 IP` : k === 'check' ? n && `验证 ${num(n)} 次` : [n && `拦了 ${num(n)} 次`, seen && `记录 ${num(seen)} 次`].filter(Boolean).join('，');
       const go = () => {
         if (k === 'ban') location.hash = '#/guard';
+        else if (k === 'graph') location.hash = '#/guard/graph';
         else if (one && !['maint', 'rule'].includes(k)) jump(title);
         else if (x) { state.jump = ['maint', 'rule'].includes(k) ? '' : title; location.hash = flowLink(k, x); }
         else { const box = dialog(name, h('p', { class: 'small muted' }, '每个域名分别设置，点域名去修改'), h('ul', { class: 'rank' }, all.map(([s, how, words]) => h('li', { class: 'row' }, h('a', { class: 'strong cut', href: flowLink(k, s), onclick: () => { state.jump = ['maint', 'rule'].includes(k) ? '' : title; box.close(); } }, s.domain), h('span', { class: 'small fdot ' + how }, words)))),
@@ -779,7 +782,7 @@ function banBox() {
 }
 // ---------- rules ----------
 // Names, ranges and defaults come from the server (cdn_common.TUNE); nothing about a single number is written here.
-const GTABS = { '': '概览', limits: '防刷与封禁', waf: 'WAF 防火墙', lists: '恶意 IP 名单', sites: '各域名', plan: '节点分配', switch: '故障切换' };
+const GTABS = { '': '概览', limits: '防刷与封禁', graph: '规则画布', waf: 'WAF 防火墙', lists: '恶意 IP 名单', sites: '各域名', plan: '节点分配', switch: '故障切换' };
 const guardTabs = arg => h('nav', { class: 'tabs', 'aria-label': '防护规则' }, Object.entries(GTABS).map(([k, name]) => h('a', { href: '#/guard' + (k && '/' + k), 'aria-current': k === arg ? 'page' : null }, name)));
 const ruleInput = (g, r, v) => r.unit === '开关' ? h('input', { type: 'checkbox', name: `${g}.${r.k}`, checked: !!v })
   : h('input', { name: `${g}.${r.k}`, type: 'number', min: r.low, max: r.high, step: 1, required: true, value: v, inputMode: 'numeric' });
@@ -897,9 +900,10 @@ async function guardSwitch(_, d) {
 }
 async function pageGuard(d, arg = '') {
   if (!(arg in GTABS)) arg = '';
-  const [g, r] = await Promise.all([arg ? null : api('guard'), ['sites', 'switch'].includes(arg) ? null : api('rules')]);
+  const [g, r] = await Promise.all([arg ? null : api('guard'), ['sites', 'switch', 'graph'].includes(arg) ? null : api('rules')]);
   const top = act => [head('防护与规则', '自动挡住刷流量和扫描。每一条规则都能在这里查看和修改', act), guardTabs(arg)];
-  if (arg) return [...top(), arg !== 'switch' && oldNodes(d), ...await { limits: guardLimits, waf: guardWaf, plan: guardPlan, sites: guardSites, lists: guardLists, switch: guardSwitch }[arg](arg === 'sites' ? d : r, d)];
+  if (arg === 'graph' && route().tab) return guardGraph(r, d);
+  if (arg) return [...top(), !['switch', 'graph'].includes(arg) && oldNodes(d), ...await { limits: guardLimits, waf: guardWaf, graph: guardGraph, plan: guardPlan, sites: guardSites, lists: guardLists, switch: guardSwitch }[arg](arg === 'sites' ? d : r, d)];
   const cap = r.values.cap, hot = flooded(d), live = d.nodes.filter(n => n.joined), left = b => { const m = Math.ceil((b.until - g.now) / 60); return m < 60 ? `${m} 分钟` : m < 2880 ? `${Math.round(m / 60)} 小时` : `${Math.round(m / 1440)} 天`; };
   const pass = (n, on) => api(`nodes/${n.id}/pass`, 'POST', { on }).then(() => { toast('已保存，约半分钟内生效'); render(true); }, e => toast(e.message, true));
   const f = form([toggle('on', g.conf.on, '开启防护', '关闭后不限制访问速度，不自动封禁，也没有流量上限'), toggle('ban', g.conf.ban, '自动封禁 IP', '关闭后只限制速度'),
@@ -1107,13 +1111,18 @@ function certState(r, t) {
   return ['good', 'ok', '正常'];
 }
 const certNodes = r => { const ok = r.nodes.filter(n => n.state === 'ok').length, all = r.nodes.length; return !all || !r.expires ? '—' : ok === all ? all > 1 ? `${all} 台一致` : '已安装' : `${ok} / ${all} 台已更新`; };
-function certUpload(r) {
+// the boxes for a certificate and its key, filled from files or by pasting
+function pemBoxes() {
   const full = h('textarea', { name: 'fullchain', rows: 6, class: 'mono', required: true, spellcheck: false, placeholder: '-----BEGIN CERTIFICATE-----\n…' }), key = h('textarea', { name: 'privkey', rows: 5, class: 'mono', required: true, spellcheck: false, autocomplete: 'off', placeholder: '-----BEGIN PRIVATE KEY-----\n…' });
-  const more = h('div', { hidden: true, class: 'note' }), yes = h('input', { type: 'checkbox' }); let seen = '';
   const file = h('input', { type: 'file', multiple: true, accept: '.pem,.crt,.cer,.key,.txt', 'aria-label': '选择证书和私钥文件', onchange: async e => {
     for (const x of e.target.files) { if (x.size > 60000) { toast(`${x.name} 太大，不像证书`, true); continue; } const text = await x.text(), has = k => text.includes(k); if (has('PRIVATE KEY-----')) key.value = (text.match(/-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?-----END [A-Z ]*PRIVATE KEY-----/) || [text])[0]; if (has('BEGIN CERTIFICATE') || has('BEGIN TRUSTED')) full.value = text.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?-----END [A-Z ]*PRIVATE KEY-----\s*/g, ''); if (!has('-----BEGIN ')) toast(`${x.name} 不是文本格式的证书，请先转成 PEM`, true); }
-    e.target.value = ''; } });
-  const d = dialog(`给 ${r.domain} 上传证书`, h('p', { class: 'small muted lead2' }, '上传后所有节点改用这张证书。它不会自动续期，到期前要自己换。私钥只保存在你的面板和节点上，不会再显示出来。'), form([field('选择文件（也可以直接粘贴到下面）', file), field('证书', full, '通常叫 fullchain.pem，要包含中间证书'), field('私钥', key, '通常叫 privkey.pem 或 .key'), more], '上传', async v => {
+    e.target.value = ''; full.dispatchEvent(new Event('input', { bubbles: true })); } });
+  return [field('选择文件（也可以直接粘贴到下面）', file), field('证书', full, '通常叫 fullchain.pem，要包含中间证书'), field('私钥', key, '通常叫 privkey.pem 或 .key')];
+}
+const noteBox = v => field('备注', h('input', { name: 'note', value: v || '', maxLength: 100, autocomplete: 'off', placeholder: '如 主站，明年 3 月换' }), '只有你能看到');
+function certUpload(r) {
+  const more = h('div', { hidden: true, class: 'note' }), yes = h('input', { type: 'checkbox' }); let seen = '';
+  const d = dialog(`给 ${r.domain} ${r.own ? '更换' : '上传'}证书`, h('p', { class: 'small muted lead2' }, '上传后所有节点改用这张证书。它不会自动续期，到期前要自己换。私钥只保存在你的面板和节点上，不会再显示出来。'), form([...pemBoxes(), more], '上传', async v => {
     const body = { fullchain: v.fullchain, privkey: v.privkey }, mark = v.fullchain + v.privkey;
     if (!(yes.checked && seen === mark)) {
       const got = await api(`certs/${r.domain}/check`, 'POST', body);
@@ -1122,31 +1131,74 @@ function certUpload(r) {
     await api('certs/' + r.domain, 'PUT', { ...body, anyway: yes.checked }); d.close(); toast('已上传，约一分钟内到达全部节点'); render(true);
   }));
 }
+// any certificate: it is read first, then the domains it fits are offered
+function certImport(g) {
+  const found = h('div', { hidden: true, class: 'body' }), yes = h('input', { type: 'checkbox' }); let ready = null;
+  const f = form([...pemBoxes(), found], '识别证书', async v => {
+    const body = { fullchain: v.fullchain, privkey: v.privkey };
+    if (!ready) {
+      const got = await api('certs/fits', 'POST', body); yes.checked = false;
+      found.hidden = false; found.replaceChildren(...[h('div', { class: 'row small' }, h('span', { class: 'muted' }, '包含的域名'), h('b', { class: 'right' }, got.names.slice(0, 4).join('、') + (got.names.length > 4 ? ` 等 ${got.names.length} 个` : ''))), h('div', { class: 'row small' }, h('span', { class: 'muted' }, '签发机构'), h('b', { class: 'right' }, got.issuer || '—')), h('div', { class: 'row small' }, h('span', { class: 'muted' }, '到期时间'), h('b', {}, cn(got.expires, ymd))),
+        !got.trusted && h('div', { class: 'note' }, icon('warn'), h('span', {}, got.why + '。', h('label', { class: 'pickall' }, yes, '仍然使用'))),
+        got.fits.length ? h('div', { class: 'fd' }, '用在哪些域名', got.fits.map(x => h('label', { class: 'pickall' }, h('input', { type: 'checkbox', 'data-d': x.domain, checked: true }), x.domain, x.own && h('span', { class: 'small muted' }, '（替换现在上传的证书）')))) : h('div', { class: 'note' }, icon('warn'), h('span', {}, '“我的域名”里没有这张证书能用的域名，请先添加域名。')), got.fits.length > 0 && noteBox('')].filter(Boolean));
+      if (got.fits.length) { ready = got; go.textContent = '导入'; found.scrollIntoView({ block: 'nearest' }); } return;
+    }
+    const domains = [...found.querySelectorAll('[data-d]:checked')].map(i => i.dataset.d); if (!domains.length) throw new Error('请选择用在哪些域名'); if (!ready.trusted && !yes.checked) throw new Error('请看上面的提示。确定要用就先勾选“仍然使用”');
+    const r = await api('certs', 'POST', { ...body, domains, note: v.note, anyway: yes.checked }); d.close(); toast(`已导入到 ${r.count} 个域名，约一分钟内到达全部节点`); render(true); });
+  const go = f.querySelector('[type=submit]'); f.addEventListener('input', e => { if (e.target.matches('textarea')) { ready = null; found.hidden = true; found.replaceChildren(); go.textContent = '识别证书'; } });
+  const d = dialog('导入证书', h('p', { class: 'small muted lead2' }, '适合买来的证书、泛域名证书和 Cloudflare 源证书。导入后不会自动续期，到期前要自己换。私钥只保存在你的面板和节点上，不会再显示出来。'), f);
+}
+const certWhy = r => !r.enabled ? '域名已停用' : r.dns === 'none' ? '查不到 DNS 记录，请先把域名指向节点' : r.dns === 'other' ? '没有只指向你的节点，或者开着 Cloudflare 小黄云' : r.dns === 'unknown' ? '正在检查 DNS' : r.error || '已指向节点，正在自动申请';
+function certApply(g) {
+  const rows = g.rows.filter(r => !r.own && !r.expires);
+  const d = dialog('申请证书', h('p', { class: 'small muted lead2' }, '域名指向节点后会自动申请，平时不用点这里。没有成功的域名可以看原因，处理好以后再申请一次。'), g.blocked && h('p', { class: 'small badt' }, g.blocked + '。'),
+    rows.length ? h('ul', { class: 'rank' }, rows.map(r => { const wait = r.ask?.state === 'wait', b = h('button', { class: 'btn', type: 'button', disabled: !!g.blocked || wait || !r.enabled || ['none', 'other'].includes(r.dns), onclick: () => { b.disabled = true; api(`certs/${r.domain}/renew`, 'POST').then(() => { d.close(); toast('已交给节点申请，约一分钟内有结果'); render(true); }, e => { b.disabled = false; toast(e.message, true); }); } }, wait ? '申请中' : '立即申请'); return h('li', { class: 'row' }, h('div', {}, h('b', {}, r.domain), h('p', { class: 'small muted' }, certWhy(r))), b); })) : h('div', { class: 'note good' }, icon('ok'), h('span', {}, '所有域名都有证书了。')),
+    h('div', { class: 'actions' }, h('a', { class: 'btn', href: '#/sites', onclick: () => d.close() }, '去添加域名'), h('button', { class: 'btn pri', type: 'button', onclick: () => d.close() }, '关闭')));
+}
+function certEdit(r) {
+  const d = dialog(`编辑 ${r.domain}`, form([noteBox(r.note)], '保存备注', async v => { await api(`certs/${r.domain}/note`, 'PUT', v); d.close(); toast('已保存'); render(true); }), h('div', { class: 'cardfoot' }, h('div', {}, h('b', {}, r.own ? '更换证书' : '改用自己的证书'), h('p', { class: 'small muted' }, r.own ? '换成新买的或重新签发的证书' : '买来的证书或 Cloudflare 源证书')), h('button', { class: 'btn', type: 'button', onclick: () => { d.close(); certUpload(r); } }, r.own ? '更换' : '上传')));
+}
 function certDialog(r, g) {
-  const line = (k, ...v) => h('div', { class: 'row' }, h('span', { class: 'muted' }, k), h('span', { class: 'right' }, ...v)), st = certState(r, g.now), wait = r.ask?.state === 'wait';
-  const ask = (kind, text) => api(`certs/${r.domain}/${kind}`, 'POST').then(() => { d.close(); toast(text || '已交给节点，约一分钟内有结果'); render(true); }), run = kind => e => { const b = e.currentTarget; b.disabled = true; ask(kind).catch(x => { b.disabled = false; toast(x.message, true); }); };
-  const can = !g.blocked && !wait && r.enabled;
+  const line = (k, ...v) => h('div', { class: 'row' }, h('span', { class: 'muted' }, k), h('span', { class: 'right' }, ...v)), st = certState(r, g.now), wait = r.ask?.state === 'wait', deep = h('div', { class: 'body' });
+  const test = e => { const b = e.currentTarget; b.disabled = true; api(`certs/${r.domain}/test`, 'POST').then(() => { d.close(); toast('已交给节点，约一分钟内有结果'); render(true); }, x => { b.disabled = false; toast(x.message, true); }); };
   const d = dialog(r.domain, h('div', { class: 'tags' }, tag(...st), tag('', r.own ? 'user' : 'sync', r.own ? '自己上传' : '自动证书')),
     r.error && h('div', { class: 'note bad' }, icon('warn'), h('span', {}, r.error)), r.why && h('div', { class: 'note' }, icon('warn'), h('span', {}, r.why + '。')),
     !r.own && r.enabled && ['other', 'none'].includes(r.dns) && h('div', { class: 'note' }, icon('warn'), h('span', {}, r.dns === 'none' ? '查不到这个域名的 DNS 记录。' : '这个域名没有只指向你的节点，或者开着 Cloudflare 小黄云。', '面板不会替它申请证书，免得白白用掉次数。')),
-    h('div', { class: 'body' }, line('签发机构', r.issuer || '—'), line('签发时间', r.start ? cn(r.start, ymd) : '—'), line('到期时间', r.expires ? `${cn(r.expires, ymd)}（剩 ${Math.max(0, Math.floor((r.expires - g.now) / 86400))} 天）` : '—'), r.names.length > 0 && line('包含的域名', r.names.slice(0, 6).join('、') + (r.names.length > 6 ? ` 等 ${r.names.length} 个` : '')),
+    h('div', { class: 'body' }, r.note && line('备注', r.note), line('签发机构', r.issuer || '—'), line('签发时间', r.start ? cn(r.start, ymd) : '—'), line('到期时间', r.expires ? `${cn(r.expires, ymd)}（剩 ${Math.max(0, Math.floor((r.expires - g.now) / 86400))} 天）` : '—'),
       r.nodes.map(n => line(n.name, h('span', { class: 'small fdot ' + (n.state === 'ok' ? 'on' : n.state === 'old' ? 'log' : 'off') }, (n.state === 'ok' ? '正在使用' : n.state === 'old' ? '还在用旧证书' : '还没有证书') + (n.online ? '' : '，节点离线')))),
-      r.ask && line(`上次${r.ask.name}`, wait ? '等待节点返回结果…' : h('span', { class: r.ask.state === 'ok' ? 'goodt' : 'badt' }, `${r.ask.message}（${ago(r.ask.done || r.ask.ts, g.now)}）`))),
+      r.ask && line(`上次${r.ask.name}`, wait ? '等待节点返回结果…' : h('span', { class: r.ask.state === 'ok' ? 'goodt' : 'badt' }, `${r.ask.message}（${ago(r.ask.done || r.ask.ts, g.now)}）`))), deep,
     g.blocked && h('p', { class: 'small badt' }, g.blocked + '。'),
-    h('div', { class: 'actions wrapb' }, !r.own && h('button', { class: 'btn', disabled: !can, onclick: run('test') }, '测试续期'), !r.own && h('button', { class: 'btn', disabled: !can, onclick: () => { d.close(); r.expires ? confirmBox('现在就续期？', '平时不用手动续期，到期前会自动换新。Let’s Encrypt 每周只给同一个域名签发 5 张证书，请不要反复续期。', '续期', () => ask('renew'), false) : ask('renew').catch(e => toast(e.message, true)); } }, r.expires ? '立即续期' : '立即申请'),
-      r.own && h('button', { class: 'btn', disabled: !can, onclick: () => { d.close(); confirmBox('换回自动证书？', '先申请好自动证书再替换，网站不会中断。你上传的证书会从面板和节点上删除。', '换回', () => ask('auto'), false); } }, '换回自动证书'), h('button', { class: 'btn' + (r.own ? ' pri' : ''), disabled: !!g.blocked, onclick: () => { d.close(); certUpload(r); } }, r.own ? '更换证书' : '上传自己的证书')));
+    h('div', { class: 'actions wrapb' }, !r.own && h('button', { class: 'btn', type: 'button', disabled: !!g.blocked || wait || !r.enabled, onclick: test }, '测试续期'), h('button', { class: 'btn pri', type: 'button', onclick: () => d.close() }, '关闭')));
+  if (r.expires) api('certs/' + r.domain).then(x => { if (!x.count) return;
+    const save = () => { const a = h('a', { href: URL.createObjectURL(new Blob([x.pem], { type: 'application/x-pem-file' })), download: r.domain + '.pem' }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
+    deep.replaceChildren(h('div', { class: 'cdeep' }, h('span', { class: 'muted' }, '包含的域名'), h('p', {}, x.names.join('、') || '—'), h('span', { class: 'muted' }, 'SHA-256 指纹'), h('p', { class: 'mono small' }, x.sha256), h('span', { class: 'muted' }, '序列号'), h('p', { class: 'mono small' }, x.serial || '—')), h('button', { class: 'link', type: 'button', onclick: save }, '下载证书（不含私钥）')); }, e => deep.replaceChildren(h('p', { class: 'small muted' }, e.message)));
+}
+function certCard(r, g) {
+  const st = certState(r, g.now), wait = r.ask?.state === 'wait', can = !g.blocked && !wait && r.enabled, left = Math.max(0, Math.floor((r.expires - g.now) / 86400)), old = r.expires && r.nodes.some(n => n.state !== 'ok');
+  const ask = (kind, text) => api(`certs/${r.domain}/${kind}`, 'POST').then(() => { toast(text); render(true); });
+  const fact = (k, v, sub, cls) => h('div', { class: 'cfact' }, h('span', { class: 'small muted' }, k), h('b', { class: cls || '' }, v), sub && h('span', { class: 'small muted' }, sub)), used = r.expires > r.start ? Math.min(100, Math.max(0, (g.now - r.start) / (r.expires - r.start) * 100)) : 0;
+  return h('article', { class: 'card ccard' }, h('div', { class: 'ctop' }, h('span', { class: 'tile' }, icon('cert')), h('div', { class: 'cname' }, h('div', { class: 'ctitle' }, h('h2', { class: 'cut' }, r.domain), tag(...st), tag('', r.own ? 'user' : 'sync', r.own ? '自己上传' : '自动证书')), h('p', { class: 'small muted cut' }, r.note ? '备注：' + r.note : r.expires ? r.issuer || '—' : r.error ? '还没有证书' : certWhy(r))),
+      h('div', { class: 'actions cbtns' }, h('button', { class: 'btn', type: 'button', 'aria-label': `查看 ${r.domain} 的证书`, onclick: () => certDialog(r, g) }, '查看'), h('button', { class: 'btn', type: 'button', 'aria-label': `编辑 ${r.domain} 的证书`, onclick: () => certEdit(r) }, '编辑'),
+        r.own ? h('button', { class: 'btn danger', type: 'button', disabled: !can, 'aria-label': `删除 ${r.domain} 上传的证书`, onclick: () => confirmBox('删除上传的证书？', '会先申请好自动证书再替换，网站不会中断。你上传的证书会从面板和节点上删除。', '删除并换回自动', () => ask('auto', '已交给节点，约一分钟内有结果'), true) }, '删除')
+          : h('button', { class: 'btn', type: 'button', disabled: !can || !r.expires && ['none', 'other'].includes(r.dns), 'aria-label': `${r.expires ? '续期' : '申请'} ${r.domain} 的证书`, onclick: () => r.expires ? confirmBox('现在就续期？', '平时不用手动续期，到期前会自动换新。Let’s Encrypt 每周只给同一个域名签发 5 张证书，请不要反复续期。', '续期', () => ask('renew', '已交给节点，约一分钟内有结果'), false) : ask('renew', '已交给节点申请，约一分钟内有结果').catch(e => toast(e.message, true)) }, wait ? '处理中' : r.expires ? '续期' : '申请'))),
+    r.error && h('p', { class: 'small badt' }, r.error), r.expires > 0 && h('div', { class: 'cfacts' }, fact('生效时间', r.start ? cn(r.start, ymd) : '—'), fact('到期时间', cn(r.expires, ymd), `剩 ${left} 天`, st[0] === 'bad' ? 'badt' : ''), fact('来源', r.own ? '自己上传' : 'ACME 自动申请', r.issuer), fact('节点', certNodes(r), '', old ? 'warnt' : '')),
+    r.expires > 0 && h('div', { class: 'bar' + (st[0] === 'bad' ? ' bad' : st[0] === 'warn' ? ' warn' : ''), role: 'img', 'aria-label': `有效期已过 ${Math.round(used)}%` }, fill('cert' + r.domain, used)));
 }
 async function pageCerts(arg) {
-  const g = await api('certs'), rows = g.rows, live = rows.filter(r => r.enabled), bad = live.filter(r => ['bad', 'warn'].includes(certState(r, g.now)[0]) && r.ask?.state !== 'wait'), first = live.filter(r => r.expires).sort((a, b) => a.expires - b.expires)[0], busyNow = rows.some(r => r.ask?.state === 'wait');
+  const g = await api('certs'), rows = g.rows, live = rows.filter(r => r.enabled), wrong = r => r.enabled && ['bad', 'warn'].includes(certState(r, g.now)[0]) && r.ask?.state !== 'wait', bad = rows.filter(wrong), first = live.filter(r => r.expires).sort((a, b) => a.expires - b.expires)[0], busyNow = rows.some(r => r.ask?.state === 'wait');
   clearTimeout(state.soon);
-  if (busyNow) state.soon = setTimeout(() => route().page === 'certs' && !document.querySelector('dialog') && render(true, true), 5000);
+  if (busyNow) state.soon = setTimeout(() => route().page === 'certs' && !document.querySelector('dialog,.main input:focus') && render(true, true), 5000);
   const open = arg && rows.find(r => r.domain === arg);
   if (open && state.opened !== arg) { state.opened = arg; setTimeout(() => certDialog(open, g), 60); } else if (!arg) state.opened = '';
-  const all = h('button', { class: 'btn', disabled: !!g.blocked || busyNow || !live.some(r => !r.own && r.dns === 'ok'), onclick: e => { const b = e.currentTarget; b.disabled = true; api('certs/test', 'POST').then(r => { toast(`正在测试 ${r.count} 个域名，每个约半分钟`); render(true); }, x => { b.disabled = false; toast(x.message, true); }); } }, icon('sync'), '测试全部续期');
-  return [head('证书', '每个域名的 HTTPS 证书。自动申请、自动续期，也可以上传自己的', all), g.blocked && rows.length > 0 && h('div', { class: 'note' }, icon('warn'), h('span', {}, g.blocked + '，之后才能在这里操作。', h('a', { href: '#/nodes', class: 'strong' }, '去看节点'))),
+  const all = h('button', { class: 'btn', disabled: !!g.blocked || busyNow || !live.some(r => !r.own && r.dns === 'ok'), onclick: e => { const b = e.currentTarget; b.disabled = true; api('certs/test', 'POST').then(r => { toast(`正在测试 ${r.count} 个域名，每个约半分钟`); render(true); }, x => { b.disabled = false; toast(x.message, true); }); } }, '测试全部续期');
+  const top = h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => render(true).then(() => toast('已刷新')) }, icon('sync'), '刷新'), all, h('button', { class: 'btn', disabled: !!g.blocked, onclick: () => certImport(g) }, icon('down'), '导入证书'), h('button', { class: 'btn pri', onclick: () => certApply(g) }, icon('plus'), '申请证书'));
+  const list = h('div', { class: 'stack' }), look = state.cert ||= { q: '', only: 'all' };
+  const paint = () => { const q = look.q.trim().toLowerCase(), got = rows.filter(r => (!q || (r.domain + ' ' + r.note).toLowerCase().includes(q)) && (look.only === 'all' || look.only === 'bad' && wrong(r) || look.only === 'own' && r.own)); list.replaceChildren(...got.length ? got.map(r => certCard(r, g)) : [h('p', { class: 'card muted' }, '没有符合条件的证书')]); };
+  paint();
+  return [head('证书', '每个域名的 HTTPS 证书。自动申请、自动续期，也可以导入自己的', rows.length > 0 && top), g.blocked && rows.length > 0 && h('div', { class: 'note' }, icon('warn'), h('span', {}, g.blocked + '，之后才能在这里操作。', h('a', { href: '#/nodes', class: 'strong' }, '去看节点'))),
     rows.length ? h('div', { class: 'stack' }, h('div', { class: 'grid g3s' }, stat('正常', 'cert', String(live.length - bad.length), `共 ${live.length} 个域名`, 'green'), stat('需要处理', 'warn', String(bad.length), bad.length ? bad.slice(0, 2).map(r => r.domain).join('、') + (bad.length > 2 ? ' 等' : '') : '没有问题'), stat('最近到期', 'wait', first ? `${Math.max(0, Math.floor((first.expires - g.now) / 86400))} 天` : '—', first ? first.domain : '还没有证书', 'violet')),
-      h('section', { class: 'card flush' }, h('div', { class: 'scroll' }, cards(h('table', { class: 'certs' }, h('thead', {}, h('tr', {}, ['域名', '状态', '来源', '到期', '节点', ''].map(t => h('th', {}, t)))), h('tbody', {}, rows.map(r => h('tr', {}, h('td', { class: 'strong' }, r.domain), h('td', {}, tag(...certState(r, g.now))), h('td', {}, r.own ? '自己上传' : '自动', r.issuer && h('span', { class: 'small muted' }, r.issuer)), h('td', {}, r.expires ? cn(r.expires, ymd) : '—', r.expires > 0 && h('span', { class: 'small muted' }, `剩 ${Math.max(0, Math.floor((r.expires - g.now) / 86400))} 天`)), h('td', { class: r.expires && r.nodes.some(n => n.state !== 'ok') ? 'warnt' : 'muted' }, certNodes(r)), h('td', { class: 'n' }, h('button', { class: 'link', type: 'button', 'aria-label': `管理 ${r.domain} 的证书`, onclick: () => certDialog(r, g) }, '管理'))))))))),
-      card('证书是怎么管理的', '', h('ol', { class: 'rules' }, [['申请', `域名指向节点后，主节点${g.primary ? `（${g.primary}）` : ''}自动向 Let’s Encrypt 申请，再发给其他节点。`], ['续期', '到期前自动换新。如果节点自带的续期没有成功，面板会让它再试，并在这里写明原因。'], ['测试续期', '走一遍完整的验证流程，但不换证书，也不占用申请次数。换过 DNS 或防火墙后可以测一次。'], ['自己上传', '适合买来的证书和 Cloudflare 源证书。不会自动续期，到期前 30 天开始提醒。']].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b))))))
+      rows.length > 1 && h('div', { class: 'row cfind' }, h('input', { type: 'search', value: look.q, placeholder: '搜索域名或备注', 'aria-label': '搜索域名或备注', oninput: e => { look.q = e.target.value; paint(); } }), h('select', { 'aria-label': '显示哪些证书', onchange: e => { look.only = e.target.value; paint(); } }, Object.entries({ all: '全部', bad: '需要处理', own: '自己上传' }).map(([k, v]) => h('option', { value: k, defaultSelected: k === look.only }, v)))), list,
+      card('证书是怎么管理的', '', h('ol', { class: 'rules' }, [['申请', `域名指向节点后，主节点${g.primary ? `（${g.primary}）` : ''}自动向 Let’s Encrypt 申请，再发给其他节点。`], ['续期', '到期前自动换新。如果节点自带的续期没有成功，面板会让它再试，并在这里写明原因。'], ['测试续期', '走一遍完整的验证流程，但不换证书，也不占用申请次数。换过 DNS 或防火墙后可以测一次。'], ['导入', '适合买来的证书和 Cloudflare 源证书，一张可以用在多个域名。不会自动续期，到期前 30 天开始提醒。']].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b))))))
       : h('section', { class: 'card empty' }, h('span', { class: 'tile big' }, icon('cert')), h('b', {}, '还没有域名'), h('a', { href: '#/sites', class: 'strong' }, '去添加'))];
 }
 

@@ -310,7 +310,7 @@ class Guard:
             if len(ips) >= 10000:
                 return
             who = ips[ip] = [0, 0, 0, 0, 0, domain]
-        for i, v in enumerate((status == 429 and not up, act in ("waf-file", "waf-path", "waf-rce", "waf-scan", "waf-mine"),
+        for i, v in enumerate((status == 429 and not up, act in ("waf-file", "waf-path", "waf-lfi", "waf-rce", "waf-scan", "waf-mine"),
                                status == 404, act in ("check", "stop"), size + OVERHEAD)):
             who[i] += v
 
@@ -410,7 +410,7 @@ class Guard:
     def accept(self, conf, sent):
         """The panel's list is the complete one: it holds what other machines found, minus what was released on the page."""
         now, old = int(time.time()), self.s["bans"]
-        self.s["conf"] = {k: conf.get(k) for k in ("on", "ban", "day", "month", "pass", "free", "again", "secret", "tune", "waf") if conf.get(k) is not None}
+        self.s["conf"] = {k: conf.get(k) for k in ("on", "ban", "day", "month", "pass", "free", "again", "secret", "tune", "waf", "graphs") if conf.get(k) is not None}
         self.s["new"] = {ip: b for ip, b in self.s["new"].items() if ip not in sent}
         bans = {}
         for ip, left in conf.get("bans", {}).items():
@@ -854,9 +854,9 @@ def desired_files(resp, guard=None, catch_all=False):
     acme, conf = resp.get("acme_proxy"), guard.s["conf"] if guard else {}
     lists = resp.get("lists") or {}
     found = {n: path[len(ROOT):] for n in ("country", "bad") if (path := list_file(n, lists.get(n)))}
-    files = {HTTP_CONF: c.http_conf(conf.get("free", []), found, lists.get("mode"))}
     on, stop, some = conf.get("on", True), guard.stop() if guard else "", False
-    tuned, waf = c.tune(conf.get("tune"), strict=False), c.clean_waf(conf.get("waf"), strict=False)
+    tuned, waf, graphs = c.tune(conf.get("tune"), strict=False), c.clean_waf(conf.get("waf"), strict=False), c.clean_graphs(conf.get("graphs") or [], strict=False)
+    files = {HTTP_CONF: c.http_conf(conf.get("free", []), found, lists.get("mode"), graphs, waf)}
     for raw in resp["sites"]:
         site = c.clean_site(raw)
         if not on:
@@ -865,7 +865,7 @@ def desired_files(resp, guard=None, catch_all=False):
         has = cert_info(site["domain"]) is not None
         some |= has
         files[f"{SITES}/cdn-{site['domain']}.conf"] = c.render_site(site, has, acme, attack=bool(guard and site["domain"] in guard.s["attack"]),
-                                                                  stop=STOP_TEXT if stop else "", secret=conf.get("secret", ""), tuned=tuned, waf=waf)
+                                                                  stop=STOP_TEXT if stop else "", secret=conf.get("secret", ""), tuned=tuned, waf=waf, graphs=graphs)
     if catch_all and some:
         files[CATCH_ALL] = c.CATCH_ALL
     return files

@@ -27,7 +27,7 @@ SITE = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_profile"
 NODE = ("id", "name", "region", "ip", "is_primary", "token_hash", "limit_gb", "probe_id", "cut", "created")
 CERT = ("domain", "fp", "fullchain", "privkey")
 OWN = (*CERT, "info", "created")
-KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token")
+KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "graphs", "cert_notes", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token")
 
 
 class Backup(threading.Thread):
@@ -163,12 +163,18 @@ class Backup(threading.Thread):
                 own.append({"domain": r["domain"], "fp": hashlib.sha256(got["fullchain"].encode()).hexdigest(), "fullchain": got["fullchain"], "privkey": got["privkey"],
                             "info": json.dumps({k: got[k] for k in ("names", "start", "expires", "issuer", "trusted", "why")}), "created": int(r.get("created") or time.time())})
         got = {k: str(v) for k, v in t["settings"].items() if k in KEYS}
-        for k in ("lists", "guard", "tune", "waf", "cf"):
+        for k in ("lists", "guard", "tune", "waf", "cf", "graphs", "cert_notes"):
             if got.get(k) and not isinstance(json.loads(got[k]), dict):
                 raise ValueError("备份里的设置不对")
         cdn_lists.clean_modes(json.loads(got.get("lists") or "{}"))
         c.tune(json.loads(got.get("tune") or "{}"), strict=False)
         c.clean_waf(json.loads(got.get("waf") or "{}"), strict=False)
+        charts = json.loads(got.get("graphs") or "{}")
+        charts = {"next": c.clean_int(charts.get("next") or 1, 1, 9999, "规则流程编号"), "list": c.clean_graphs(charts.get("list") or [])}
+        for x in charts["list"]:
+            x["sites"] = [d for d in x["sites"] if d in names]
+        got["graphs"] = json.dumps(charts, ensure_ascii=False)
+        got["cert_notes"] = json.dumps({d: c.clean_words(v, 100, "备注") for d, v in json.loads(got.get("cert_notes") or "{}").items() if d in names}, ensure_ascii=False)
         g = json.loads(got.get("guard") or "{}")
         g = {**{k: c.clean_bool(g[k]) for k in ("on", "ban", "month") if k in g}, **({"day_gb": g["day_gb"] and c.clean_int(g["day_gb"], 0, 10**6, "每天流量上限")} if "day_gb" in g else {}),
              "allow": [c.clean_net(v) for v in g.get("allow", [])]}

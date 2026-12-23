@@ -26,6 +26,7 @@ import cdn_backup
 import cdn_certs
 import cdn_cf
 import cdn_common as c
+import cdn_graph
 import cdn_lists
 import cdn_probe
 import cdn_rules as rules
@@ -467,7 +468,8 @@ class Updater:
 class Panel:
     def __init__(self, store):
         self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
-        self.lists, self.certs = cdn_lists.Lists(store), cdn_certs.Certs(self, ApiError)
+        self.lists, self.certs, self.graphs = cdn_lists.Lists(store), cdn_certs.Certs(self, ApiError), cdn_graph.Graphs(self, ApiError)
+        self.lists.asked = lambda: self.graphs.wants()[1]
         store.country = lambda ip: self.lists.country.find(ip)
         self.cf, self.backup, self.totp_new = cdn_cf.Failover(self), cdn_backup.Backup(self, LOCK), None
 
@@ -600,6 +602,8 @@ class Panel:
             self.s.run("DELETE FROM sites WHERE domain=?", domain)
             for table in ("certs", "own_certs", "cert_asks", "jobs", "requests"):
                 self.s.run(f"DELETE FROM {table} WHERE domain=?", domain)
+            self.graphs.forget(domain)
+            self.certs.note(domain, "")
             self.s.bump()
             self.s.event(actor, f"删除域名 {domain}")
 
@@ -912,10 +916,10 @@ class Panel:
                    now(), str(body.get("applied")), error, json.dumps(body.get("stats", {})), json.dumps(health),
                    json.dumps(certs), json.dumps({d: str(e)[:400] for d, e in body.get("cert_errors", {}).items() if d in known}),
                    node["id"])
-        primary = next((n for n in nodes if n["is_primary"]), None)
+        primary, need = next((n for n in nodes if n["is_primary"]), None), self.graphs.wants()
         resp = {"version": self.s.get("version", "0"), "sites": [{k: s[k] for k in SITE_FIELDS} for s in sites],
                 "acme_proxy": None if node["is_primary"] else primary["ip"], "guard": self.guard_for(node),
-                "lists": self.lists.for_node(any(s["options"]["geo_mode"] != "off" for s in sites))}
+                "lists": self.lists.for_node(need[0] or any(s["options"]["geo_mode"] != "off" for s in sites), bool(need[1]))}
         if update := self._update(node, body):
             resp["update"] = update
         self._job_results(node, body.get("jobs") or {})
@@ -1084,10 +1088,12 @@ class Panel:
         used, limit = rules.usage({**node, "probe": self.probe.view(node["probe_id"]), "month": self.month_net(node["id"])})
         if not self.s.get("guard_secret"):
             self.s.set("guard_secret", secrets.token_hex(16))
+        if cdn_graph.Graphs.version(node) < cdn_graph.NEEDS:  # an older program throws all settings away when it sees a word it does not know
+            waf = {**waf, "off": [k for k in waf["off"] if k in ("file", "path", "sqli", "xss", "rce")]}
         ban, is_free = conf["on"] and conf["ban"], self.checker(free)
         rows = self.s.all("SELECT ip,max(until) until FROM bans WHERE until>? GROUP BY ip ORDER BY 2 DESC LIMIT 5000", now()) if conf["on"] else []
         again = self.s.all("SELECT ip,count(*) n FROM bans WHERE until>? AND node IS NOT NULL GROUP BY ip LIMIT 5000", now() - 86400) if ban else []
-        return {"on": conf["on"], "ban": ban, "day": self.day_cap(conf, limit, tuned["cap"]) if conf["on"] else 0, "tune": tuned, "waf": waf,
+        return {"on": conf["on"], "ban": ban, "day": self.day_cap(conf, limit, tuned["cap"]) if conf["on"] else 0, "tune": tuned, "waf": waf, "graphs": self.graphs.active(),
                 "month": bool(conf["on"] and conf["month"] and limit and used >= limit * tuned["cap"]["stop"] / 100), "pass": json.loads(self.s.get("guard_pass") or "{}").get(str(node["id"]), ""),
                 "free": free, "secret": self.s.get("guard_secret"), "again": {r["ip"]: r["n"] for r in again},
                 "bans": {r["ip"]: r["until"] - now() for r in rows if not is_free(r["ip"])}}
@@ -1228,7 +1234,8 @@ class Panel:
             total = read(f"SELECT coalesce(sum(req),0) n FROM traffic WHERE ts>?{only}", since, *args)[0]["n"]
             bans = read(f"SELECT count(DISTINCT ip) n FROM bans WHERE ts>? AND node IS NOT NULL{only}", since, *args)[0]["n"]
         return {"acts": acts, "total": total, "bans": bans, "guard": conf["on"], "ban": conf["on"] and conf["ban"],
-                "lists": {k: v for k, v in self.lists.modes().items()}, "waf_types": len(c.WAF_NAMES) - len(waf["off"]), "waf_own": len(waf["own"])}
+                "lists": {k: v for k, v in self.lists.modes().items()}, "waf_types": len(c.WAF_NAMES) - len(waf["off"]), "waf_own": len(waf["own"]),
+                "graphs": [{"id": g["id"], "name": g["name"], "mode": g["mode"]} for g in self.graphs.active() if (domain in g["sites"] if domain else g["sites"]) or g["all"]]}
 
     def logs(self, domain, q):
         """Single requests, newest first."""
@@ -1252,7 +1259,7 @@ class Panel:
         with self.s.reader() as read:
             rows = read(f"SELECT *, cc(ip) cc, (SELECT name FROM nodes WHERE nodes.id=requests.node) node_name FROM requests WHERE {' AND '.join(where)} "
                         "ORDER BY ts DESC, id DESC LIMIT 101 OFFSET ?", *args, skip)
-        return {"rows": [{k: v for k, v in r.items() if k not in ("domain", "page", "node")} for r in rows[:100]], "more": len(rows) > 100}
+        return {"rows": [{k: v for k, v in r.items() if k not in ("domain", "page", "node")} for r in rows[:100]], "more": len(rows) > 100, "graphs": self.graphs.names()}
 
     def stats(self, domain, span):
         """Visitors, popular pages and refused requests, from the request log."""
@@ -1289,11 +1296,11 @@ class Panel:
             if host != re.sub(r"^www\.", "", domain):
                 sources[host or "直接访问"] = sources.get(host or "直接访问", 0) + r["n"]
         rank = lambda d: [{"k": k, "n": n} for k, n in sorted(d.items(), key=lambda x: -x[1])[:10]]
-        return {**out, "browsers": rank(browsers), "devices": rank(devices), "refs": rank(sources), "now": now(), "keep_days": KEEP_LOGS // 86400}
+        return {**out, "browsers": rank(browsers), "devices": rank(devices), "refs": rank(sources), "now": now(), "keep_days": KEEP_LOGS // 86400, "graphs": self.graphs.names()}
 
 
 # ---------- HTTP ----------
-STATIC = {"/": ("web/index.html", "text/html"), "/app.js": ("web/app.js", "text/javascript"), "/theme.js": ("web/theme.js", "text/javascript"),
+STATIC = {"/": ("web/index.html", "text/html"), "/app.js": ("web/app.js", "text/javascript"), "/canvas.js": ("web/canvas.js", "text/javascript"), "/theme.js": ("web/theme.js", "text/javascript"),
           "/style.css": ("web/style.css", "text/css"), "/icon.svg": ("web/icon.svg", "image/svg+xml"),
           "/cdn_agent.py": ("cdn_agent.py", "text/plain"), "/cdn_common.py": ("cdn_common.py", "text/plain"),
           "/cdn-panel.sh": ("install.sh", "text/plain")}
@@ -1545,8 +1552,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, c.page(p.site(domain), kind).encode(), "text/html", policy="sandbox; default-src https: data: 'unsafe-inline'")
             case ("GET", "flow"):
                 return self.send(200, p.flow(query.get("domain", [None])[0]))
+            case ("GET", "graphs"):
+                return self.send(200, p.graphs.view())
+            case ("POST", "graphs"):
+                with LOCK:
+                    return self.send(200, p.graphs.save(data, actor))
+            case ("POST", "graphs", "try"):
+                return self.send(200, p.graphs.attempt(data))
+            case ("PUT", "graphs", number) if number.isdecimal():
+                with LOCK:
+                    return self.send(200, p.graphs.save(data, actor, int(number)))
+            case ("DELETE", "graphs", number) if number.isdecimal():
+                with LOCK:
+                    p.graphs.delete(int(number), actor)
             case ("GET", "certs"):
                 return self.send(200, p.certs.view())
+            case ("POST", "certs"):
+                with LOCK:
+                    return self.send(200, p.certs.spread(data, actor))
+            case ("POST", "certs", "fits"):
+                return self.send(200, p.certs.fits(data))
+            case ("GET", "certs", domain):
+                return self.send(200, p.certs.detail(domain))
+            case ("PUT", "certs", domain, "note"):
+                p.site(domain)
+                with LOCK:
+                    p.certs.note(domain, data.get("note"))
             case ("POST", "certs", "test"):
                 return self.send(200, p.certs.ask("", "test", actor))
             case ("POST", "certs", domain, "check"):
