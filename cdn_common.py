@@ -4,12 +4,13 @@ Nodes never accept raw nginx text from the panel. They receive structured
 fields, validate them again here, and render the configuration themselves.
 """
 import hashlib
+import html
 import ipaddress
 import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.4.0"  # same as the VERSION file
+VERSION = "1.5.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -85,6 +86,10 @@ DEFAULTS = {
     "rules": [], "res_headers": [], "req_headers": [], "sec_headers": False, "hide_origin": False,
     "host_header": "", "origin_verify": False, "origins": [], "sticky": False, "guard": "auto",
     "xmlrpc_off": False, "login_limit": 0,
+    "geo_mode": "off", "geo_list": [], "geo_act": "block", "lists": True,
+    "err_page": "down", "err_title": "", "err_text": "", "err_html": "",
+    "maint": False, "maint_title": "", "maint_text": "", "maint_html": "",
+    "rate_kb": 0, "rate_after": 5, "rate_conn": 0,
 }
 # Every number behind the protection and the node assignment, with the range the page accepts. The panel stores what
 # differs from the default; nodes check the values again. A page of one site can fire many requests, and a school or a
@@ -269,6 +274,23 @@ def clean_text(value, name):
     return value
 
 
+def clean_words(value, limit, name, lines=False):
+    """Text for our own pages. It is escaped where it is used, so any language and any sign is fine."""
+    value = str(value or "").replace("\r\n", "\n").strip()
+    if len(value) > limit:
+        raise ValueError(f"{name}最多 {limit} 个字")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]" if lines else r"[\x00-\x1f\x7f\ud800-\udfff]", value):
+        raise ValueError(f"{name}里有不能显示的字符")
+    return value
+
+
+def clean_country(value):
+    value = value.upper()
+    if not re.fullmatch("[A-Z]{2}", value) or value == "ZZ":
+        raise ValueError(f"国家代码不对：{value[:10]}（两个字母，例如 CN）")
+    return value
+
+
 def clean_rule(raw):
     action = raw.get("action")
     if action not in ACTIONS:
@@ -338,6 +360,24 @@ def clean_options(raw):
         o[k] = clean_rows(o[k], clean_header, 20, name)
         if len({x["name"].lower() for x in o[k]}) != len(o[k]):
             raise ValueError(f"{name}里有重复的名字")
+    if o["geo_mode"] not in ("off", "deny", "only"):
+        raise ValueError("国家和地区的模式不对")
+    if o["geo_act"] not in ("block", "check"):
+        raise ValueError("国家和地区的处理方式不对")
+    o["geo_list"] = clean_list(o["geo_list"], clean_country, 250, "国家和地区")
+    if o["geo_mode"] != "off" and not o["geo_list"]:
+        raise ValueError("请先选择国家或地区")
+    if o["err_page"] not in ("off", "down", "all"):
+        raise ValueError("错误页的模式不对")
+    for k, name in (("err", "错误页"), ("maint", "维护页")):
+        o[k + "_title"] = clean_words(o[k + "_title"], 60, name + "标题")
+        o[k + "_text"] = clean_words(o[k + "_text"], 500, name + "说明", lines=True)
+        o[k + "_html"] = clean_words(o[k + "_html"], 20000, name + "代码", lines=True)
+    o["rate_kb"] = clean_int(o["rate_kb"], 0, 10**6, "下载速度")
+    if 0 < o["rate_kb"] < 32:
+        raise ValueError("下载速度不能低于 32 KB/s，否则网页也打不开")
+    o["rate_after"] = clean_int(o["rate_after"], 0, 1024, "不限速的开头部分")
+    o["rate_conn"] = clean_int(o["rate_conn"], 0, 100, "同时下载数")
     o["host_header"] = clean_domain(o["host_header"]) if o["host_header"] else ""
     o["origins"] = clean_rows(o["origins"], clean_extra, 5, "其他源站")
     if o["sticky"] and any(x["backup"] for x in o["origins"]):
@@ -391,10 +431,47 @@ map $upstream_http_vary $cdn_vary {{ default 1; "" 0; "~*^[ ,]*accept-encoding[ 
 LOCAL = ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
 
 
-def http_conf(free=()):
-    """free: addresses that never count as an attacker (our own machines, the administrator, the list on the page)."""
+LIST_MODES = ("off", "check", "block")
+LIST_KINDS = {"d": ("drop",), "i": ("ipsum",), "b": ("drop", "ipsum")}
+
+
+def list_conf(name, text):
+    """Lists arrive as plain data. -> rows for an nginx geo block, or ValueError when a single line is not what it should be"""
+    out, last = [], -1
+    if name == "country":
+        dotted = lambda n: f"{n >> 24}.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}"
+        for a, b, cc in re.findall(r"^([0-9]{1,10}) ([0-9]{1,10}) ([A-Z]{2})$", text, re.M | re.A):
+            a, b = int(a), int(b)
+            if not last < a <= b < 2**32:
+                raise ValueError("country list is not in order")
+            last = b
+            out.append(f"{dotted(a)}-{dotted(b)} {cc};\n")
+    elif name == "bad":
+        for kind, net in re.findall(r"^([dib]) ([0-9.]{7,15}/[0-9]{1,2})$", text, re.M | re.A):
+            if ipaddress.IPv4Network(net).prefixlen < 8:
+                raise ValueError("network too large")
+            out.append(f"{net} {kind};\n")
+    if not out or len(out) != text.count("\n"):
+        raise ValueError(f"{name} list has unexpected lines")
+    return "".join(out)
+
+
+def http_conf(free=(), files=None, mode=None):
+    """free: addresses that never count as an attacker (our own machines, the administrator, the list on the page).
+    files: where the lists of countries and known attackers are on this machine; mode: what each list of attackers is used for."""
     rows = "".join(f" {n} 1;" for n in sorted({n for v in free for n in nets(clean_net(v))} - {"127.0.0.1"}))
-    return HTTP_CONF + f"geo $cdn_free {{ default 0; 127.0.0.1 1;{rows} }}\n"
+    files, mode = files or {}, mode or {}
+    include = lambda name: f" include {files[name]};" if files.get(name) else ""
+    use = {k: next((m for m in ("block", "check") if m in [mode.get(n) for n in names]), "") for k, names in LIST_KINDS.items()}
+    pick = lambda m: "".join(f" 0{k} 1;" for k, v in use.items() if v == m)
+    return HTTP_CONF + f"""geo $cdn_free {{ default 0; 127.0.0.1 1;{rows} }}
+geo $cdn_cc {{ ranges; default ZZ;{include("country")} }}
+geo $cdn_bad {{ default "";{include("bad")} }}
+map "$cdn_free$cdn_bad" $cdn_listed {{ default 0;{pick("block")} }}
+map "$cdn_free$cdn_bad" $cdn_doubt {{ default 0;{pick("check")} }}
+# Our own pages are for people: programs and embedded files get one short line instead.
+map "$request_method $http_accept" $cdn_html {{ default 0; "~^(GET|HEAD) .*text/html" 1; }}
+"""
 
 
 # Requests that name none of our sites come from scanners walking through addresses.
@@ -412,6 +489,7 @@ TLS = """    ssl_session_cache shared:cdn_ssl:10m;
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_prefer_server_ciphers off;"""
 
+BIG_EXT = r"(mp4|m4v|webm|mov|mkv|avi|ts|flv|mp3|m4a|flac|wav|zip|rar|7z|tar|gz|bz2|xz|apk|ipa|exe|msi|dmg|pkg|deb|rpm|iso|img|bin|pdf)"
 MEDIA = r"\.(png|jpe?g|gif|webp|avif|svg|bmp|mp4|m4v|webm|mov|mkv|mp3|m4a|flac|wav|zip|rar|7z|gz|apk|exe|dmg|iso|pdf)$"
 # Checked against the address and query string only, first match wins. Request bodies are not inspected.
 WAF = (
@@ -520,8 +598,48 @@ def challenge_page(token):
             "else setTimeout(function(){location.reload()},300)</script>")
 
 
-def _guard(uid, allow, level, token, tuned):
-    """-> (http-level text, server-level text, variable that asks for the browser check or None)"""
+PAGES = "/etc/nginx/cdn-pages"
+PAGE_WORDS = {"down": ("网站暂时打不开", "网站的服务器现在没有回应，通常几分钟内会恢复。这个页面会自动重试，也可以稍后再来。"),
+              "maint": ("网站维护中", "我们正在维护网站，很快就回来。给你带来不便，请谅解。")}
+
+
+def page(site, kind):
+    """The page visitors get when the origin fails (down) or while the site is closed on purpose (maint)."""
+    o, k = site["options"], {"down": "err", "maint": "maint"}[kind]
+    if o[k + "_html"]:
+        return o[k + "_html"] + f"\n<!-- {MARKER} -->\n"
+    title, text = (html.escape(o[f"{k}_{x}"] or d) for x, d in zip(("title", "text"), PAGE_WORDS[kind]))
+    return f"""<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex">
+<meta http-equiv="refresh" content="{30 if kind == "down" else 120}"><title>{title}</title>
+<style>:root{{color-scheme:light dark}}body{{margin:0;min-height:100vh;display:grid;place-items:center;font:16px/1.7 system-ui,sans-serif;background:Canvas;color:CanvasText}}
+main{{max-width:30rem;padding:2rem;text-align:center}}h1{{font-size:1.5rem;margin:0 0 .5rem}}p{{margin:0;opacity:.75;white-space:pre-line}}small{{display:block;margin-top:2rem;opacity:.5}}</style></head>
+<body><main><h1>{title}</h1><p>{text}</p><small>{html.escape(site["domain"])}</small></main></body></html>
+<!-- {MARKER} -->
+"""
+
+
+def page_files(site):
+    o, d = site["options"], site["domain"]
+    return {f"{d}-{kind}.html": page(site, kind) for kind, on in (("down", o["err_page"] != "off"), ("maint", o["maint"])) if on}
+
+
+def _page_location(domain, kind, code, wait):
+    return f"""    location @cdn_{kind} {{
+        root {PAGES};
+        types {{ text/html html; }}
+        default_type text/plain;
+        charset utf-8;
+        add_header Retry-After {wait} always;
+        add_header Cache-Control no-store always;
+        if ($cdn_html = 0) {{ return {code} "{PAGE_WORDS[kind][0]}\\n"; }}
+        rewrite ^ /{domain}-{kind}.html break;
+    }}
+"""
+
+
+def _guard(uid, allow, level, tuned):
+    """-> (http-level text, server-level text)"""
     g, out = tuned[level], []
     out.append(f'map "$cdn_free{allow}" $cdn_gk_{uid} {{ default ""; 00 $binary_remote_addr; }}')
     out.append(f'map "$cdn_free{allow}$uri" $cdn_gd_{uid} {{ default ""; "~*\\.{STATIC_EXT}$" ""; "~^00" $binary_remote_addr; }}')
@@ -529,16 +647,23 @@ def _guard(uid, allow, level, token, tuned):
     out.append(f"limit_req_zone $cdn_gk_{uid} zone=cdn_ga_{uid}:2m rate={g['all']}r/s;")
     out.append(f"limit_conn_zone $cdn_gk_{uid} zone=cdn_gc_{uid}:2m;\nlimit_conn_zone $server_name zone=cdn_gs_{uid}:32k;")
     server = (f"    limit_req zone=cdn_gd_{uid} burst={g['dyn_burst']} nodelay;\n    limit_req zone=cdn_ga_{uid} burst={g['all_burst']} nodelay;\n"
-              f"    limit_conn cdn_gc_{uid} {g['conn']};\n    limit_conn cdn_gs_{uid} {g['site']};\n    limit_conn_status 429;\n    limit_conn_log_level info;\n")
-    if level != "strict" or not token or not g["check"]:
-        return "\n".join(out), server, None
+              f"    limit_conn cdn_gc_{uid} {g['conn']};\n    limit_conn cdn_gs_{uid} {g['site']};\n")
+    return "\n".join(out), server
+
+
+def _check(uid, allow, always, wants, token):
+    """Ask for the browser check: always, or only when one of `wants` is 1. -> (http-level text, server-level text, variable)"""
+    out, some = [], "0"
+    if not always:
+        some = f"$cdn_calm_{uid}"
+        out.append(f'map "{"".join(wants)}" {some} {{ default 1; ~1 0; }}')
     # Only pages are checked. Programs calling an interface cannot run a script, so those paths keep just the limits.
     out.append(f'map "$http_authorization$http_x_emby_authorization$http_x_emby_token" $cdn_app_{uid} {{ default 1; "" 0; }}')
-    out.append(f'map "$cdn_free{allow}$cdn_app_{uid}:$request_method:$http_upgrade|$cookie_cdn_ck|$uri" $cdn_ck_{uid} {{\n    default 0;\n'
-               f'    "~^000:[A-Z]+:[^|]*\\|{token}\\|" 0;\n    "~*\\.({STATIC_EXT[1:-1]}|txt|xml|json|map|mp4|mp3|pdf|zip)$" 0;\n'
-               '    "~*^000:GET:[^|]*\\|[^|]*\\|/([^/]+/)?(api|wp-json|feed|emby|\\.well-known)(/|$)" 0;\n    "~*^000:GET:websocket\\|" 0;\n    "~^000:(GET|HEAD):" 1;\n}')
-    server += f"    error_page 418 = @cdn_check;\n    if ($cdn_ck_{uid}) {{ return 418; }}\n"
-    return "\n".join(out), server, f"$cdn_ck_{uid}"
+    out.append(f'map "$cdn_free{allow}$cdn_app_{uid}{some}:$request_method:$http_upgrade|$cookie_cdn_ck|$uri" $cdn_ck_{uid} {{\n    default 0;\n'
+               f'    "~^0000:[A-Z]+:[^|]*\\|{token}\\|" 0;\n    "~*\\.({STATIC_EXT[1:-1]}|txt|xml|json|map|mp4|mp3|pdf|zip)$" 0;\n'
+               '    "~*^0000:GET:[^|]*\\|[^|]*\\|/([^/]+/)?(api|wp-json|feed|emby|\\.well-known)(/|$)" 0;\n    "~*^0000:GET:websocket\\|" 0;\n    "~^0000:(GET|HEAD):" 1;\n}')
+    # 597 and 598 exist only inside nginx, so an answer of the origin can never lead to these pages
+    return "\n".join(out), f"    error_page 597 = @cdn_check;\n    if ($cdn_ck_{uid}) {{ return 597; }}\n", f"$cdn_ck_{uid}"
 
 
 def _guards(site, uid, level, token, tuned, waf):
@@ -556,6 +681,17 @@ def _guards(site, uid, level, token, tuned, waf):
         parts.append(var)
     if o["ip_deny"]:
         reason(add("geo", "", "cdn_ipdeny", ["default 0"] + [f"{n} 1" for n in sorted({n for v in o["ip_deny"] for n in nets(v)})]), "ip")
+    wants = []
+    if o["geo_mode"] != "off":  # an address nobody can place is let through
+        a, b = (0, 1) if o["geo_mode"] == "deny" else (1, 0)
+        far = add("map", '"$cdn_free$cdn_cc" ', "cdn_far", [f"default {a}", "~^1 0", "0ZZ 0"] + [f"0{cc} {b}" for cc in o["geo_list"]])
+        if o["geo_act"] == "block":
+            reason(far, "country")
+        else:
+            wants.append(far)
+    if o["lists"]:
+        reason("$cdn_listed", "badip")
+        wants.append("$cdn_doubt")
     if o["ua_deny"]:
         reason(add("map", "$http_user_agent ", "cdn_ua", ["default 0"] + [f'"~*{re.escape(v)}" 1' for v in o["ua_deny"]]), "ua")
     if o["hotlink"]:
@@ -578,11 +714,11 @@ def _guards(site, uid, level, token, tuned, waf):
         reason(both, None)
     act = add("map", '"' + ":".join(parts) + '" ', "cdn_act", reasons)
     deny = add("map", f"{act} ", "cdn_deny", ["default 1", '"" 0'] + (['"~^waf" 0', '"waf-mine" 1'] if o["waf"] == "log" else []))
-    limits, check = [], None
+    limits, conns, check = [], [], None
     if level != "off":
-        text, server, check = _guard(uid, allow, level, token, tuned)
+        text, server = _guard(uid, allow, level, tuned)
         out.append(text)
-        limits.append(server)
+        conns.append(server)
     for i, r in enumerate(o["limits"]):
         # images, scripts and allow-listed addresses do not count
         key = add("map", f'"{allow}$uri" ', f"cdn_lk{i}", ['default ""', f'"~*^0.*\\.{STATIC_EXT}$" ""', f'"~{wildcard("0" + r["path"])}" $binary_remote_addr'])
@@ -593,8 +729,26 @@ def _guards(site, uid, level, token, tuned, waf):
         key = add("map", f'"{allow}$request_method:$uri" ', "cdn_login", ['default ""', r'"~*^0POST:.*/wp-login\.php(/|$)" $binary_remote_addr'])
         out.append(f"limit_req_zone {key} zone=cdn_login_{uid}:1m rate={n}r/m;")
         limits.append(f"    limit_req zone=cdn_login_{uid}{f' burst={n - 1} nodelay' if n > 1 else ''};\n")
-    if limits:
+    if o["rate_kb"]:
+        rate = add("map", f'"$cdn_free{allow}" ', "cdn_rate", ["default 0", f"00 {o['rate_kb']}k"])
+        conns.append(f"    limit_rate {rate};\n    limit_rate_after {o['rate_after']}m;\n")
+    if o["rate_conn"]:  # a page loads many small files at once, so only large files and parts of files count
+        key = add("map", f'"$cdn_free{allow}$http_range|$uri" ', "cdn_part", ['default ""', '"~^00[^|]+\\|" $binary_remote_addr', f'"~*^00.*\\.{BIG_EXT}$" $binary_remote_addr'])
+        out.append(f"limit_conn_zone {key} zone=cdn_part_{uid}:2m;")
+        conns.append(f"    limit_conn cdn_part_{uid} {o['rate_conn']};\n")
+    if any("limit_conn " in x for x in conns):
+        conns.append("    limit_conn_status 429;\n    limit_conn_log_level info;\n")
+    if limits or level != "off":
         limits.append("    limit_req_status 429;\n    limit_req_log_level info;\n")
+    if o["maint"]:  # the administrator and the allow list still see the real site
+        shut = add("map", f'"$cdn_free{allow}" ', "cdn_shut", ["default 0", "00 1"])
+        limits.append(f"    if ({shut}) {{ return 598; }}\n")
+    always = level == "strict" and tuned["strict"]["check"]
+    if token and (always or wants):
+        text, server, check = _check(uid, allow, always, wants, token)
+        out.append(text)
+        limits.append(server)
+    limits = conns + limits
     if check:  # shown in the log, so that addresses which never pass can be blocked
         act = add("map", f'"{check}{act}" ', "cdn_why", [f"default {act}", '"1" check'])
     return "\n".join(out), act, deny, "".join(limits), check
@@ -712,6 +866,11 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
     gzip_types text/css text/plain text/javascript application/javascript application/json application/manifest+json image/svg+xml;
     if ({deny}) {{ return 403; }}
 {limits}""")
+    if o["err_page"] != "off":
+        both = o["err_page"] == "all"  # also replace what the origin itself says when its program is down
+        out.append(f"    error_page 502 {'503 ' if both else ''}504 @cdn_down;\n{'    proxy_intercept_errors on;' if both else ''}\n" + _page_location(domain, "down", 502, 30))
+    if o["maint"]:
+        out.append("    error_page 598 =503 @cdn_maint;\n" + _page_location(domain, "maint", 503, 600))
     if check:
         out.append(f"""    location @cdn_check {{
         default_type text/html;
@@ -737,8 +896,10 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
         proxy_cache_lock on;
         proxy_cache_use_stale error timeout updating http_502 http_503 http_504;{skip}{ttl}{headers}
         add_header X-Cache $upstream_cache_status always;{target}"""
+    # nginx cannot slow down an unbuffered answer; keep what is waiting in memory instead of filling the disk
+    slow = "\n        proxy_max_temp_file_size 0;" if o["rate_kb"] else ""
     plain = f"""{proxy}{headers}
-        proxy_buffering {'on' if site['buffering'] else 'off'};{target}"""
+        proxy_buffering {'on' if site['buffering'] or site['options']['rate_kb'] else 'off'};{slow}{target}"""
     for r in o["rules"]:
         redirect = r["action"].startswith("redirect")
         match = f'~ "{wildcard(r["path"], redirect)}"'

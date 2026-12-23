@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import cdn_cf
 import cdn_common as c
+import cdn_lists
 import cdn_probe
 
 FORMAT, PACKED, OPEN = 1, 6 << 20, 40 << 20
@@ -23,7 +24,7 @@ NAME = re.compile(r"(auto|hand|before)-(\d{8}-\d{6})\.json\.gz")
 SITE = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_profile", "cache_days", "max_upload_mb", "buffering", "enabled", "cache_version", "options", "created")
 NODE = ("id", "name", "region", "ip", "is_primary", "token_hash", "limit_gb", "probe_id", "cut", "created")
 CERT = ("domain", "fp", "fullchain", "privkey")
-KEYS = ("guard", "guard_secret", "tune", "waf", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token")
+KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token")
 
 
 class Backup(threading.Thread):
@@ -149,9 +150,10 @@ class Backup(threading.Thread):
                     raise ValueError(f"备份里 {r['domain']} 的证书不对")
                 certs.append({k: r[k] for k in CERT})
         got = {k: str(v) for k, v in t["settings"].items() if k in KEYS}
-        for k in ("guard", "tune", "waf", "cf"):
+        for k in ("lists", "guard", "tune", "waf", "cf"):
             if got.get(k) and not isinstance(json.loads(got[k]), dict):
                 raise ValueError("备份里的设置不对")
+        cdn_lists.clean_modes(json.loads(got.get("lists") or "{}"))
         c.tune(json.loads(got.get("tune") or "{}"), strict=False)
         c.clean_waf(json.loads(got.get("waf") or "{}"), strict=False)
         g = json.loads(got.get("guard") or "{}")

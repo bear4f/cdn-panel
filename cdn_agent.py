@@ -3,8 +3,10 @@
 nginx (with rollback), and reports health and traffic. Runs as root."""
 import ast
 import glob
+import gzip
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
@@ -19,6 +21,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 import cdn_common as c
@@ -29,6 +32,8 @@ CERTS = ROOT + "/etc/cdn-node/certs"
 STATE = ROOT + "/var/lib/cdn-node/state.json"
 SITES = ROOT + "/etc/nginx/sites-enabled"
 HTTP_CONF = ROOT + "/etc/nginx/conf.d/cdn-http.conf"
+LISTS = ROOT + "/etc/nginx/cdn-lists"
+PAGES = ROOT + c.PAGES
 LOG = ROOT + "/var/log/nginx/cdn-stats.log"
 LIVE = ROOT + "/etc/letsencrypt/live"
 CACHE = ROOT + "/var/cache/nginx/cdn"
@@ -42,6 +47,7 @@ MAX_LOG = 200 << 20  # a flood must not fill the disk: once read, a log this lar
 MAX_ROWS = 2000  # request details sent per sync; totals are always complete
 MAX_ROW_BYTES = 3 << 20
 INTERVAL = 20
+MAX_LIST = 40 << 20
 
 
 def log(*args):
@@ -683,16 +689,57 @@ class Issuer:
         self.busy.discard(domain)
 
 
+# ---------- lists of countries and known attackers ----------
+def list_file(name, want):
+    """-> the file nginx should read: the wanted one, or the one from before while the new one is not here yet"""
+    if not want:
+        return None
+    path = f"{LISTS}/{name}-{want[:16]}.conf"
+    return path if os.path.exists(path) else max(glob.glob(f"{LISTS}/{name}-*.conf"), key=os.path.getmtime, default=None)
+
+
+def fetch_lists(url, token, lists):
+    """Both files together are a few MB and rarely change. A failure leaves everything as it is and is tried again with the next sync."""
+    for name in ("country", "bad"):
+        want = lists.get(name)
+        if not want or not re.fullmatch("[0-9a-f]{64}", want) or os.path.exists(path := f"{LISTS}/{name}-{want[:16]}.conf"):
+            continue
+        try:
+            req = urllib.request.Request(f"{url}/api/node/list/{name}", headers={"Authorization": "Bearer " + token, "User-Agent": "cdn-node"})
+            with OPENER.open(req, timeout=60) as r:
+                data = r.read(MAX_LIST + 1)
+            if hashlib.sha256(data).hexdigest() != want:
+                raise ValueError("not the expected file")
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+                text = f.read(MAX_LIST + 1)
+            if len(text) > MAX_LIST:
+                raise ValueError("too large")
+            write(path, f"{c.MARKER}\n" + c.list_conf(name, text.decode("ascii")))
+            log("new list:", name)
+        except (OSError, ValueError, EOFError, zlib.error) as exc:
+            log("list", name, "not updated:", exc)
+
+
+def drop_lists(lists):
+    """Once nginx has reloaded: remove the files it no longer reads."""
+    for path in glob.glob(f"{LISTS}/*.conf"):
+        if path not in [list_file(n, lists.get(n)) for n in ("country", "bad")]:
+            os.unlink(path)
+
+
 # ---------- nginx ----------
 def desired_files(resp, guard=None, catch_all=False):
     acme, conf = resp.get("acme_proxy"), guard.s["conf"] if guard else {}
-    files = {HTTP_CONF: c.http_conf(conf.get("free", []))}
+    lists = resp.get("lists") or {}
+    found = {n: path[len(ROOT):] for n in ("country", "bad") if (path := list_file(n, lists.get(n)))}
+    files = {HTTP_CONF: c.http_conf(conf.get("free", []), found, lists.get("mode"))}
     on, stop, some = conf.get("on", True), guard.stop() if guard else "", False
     tuned, waf = c.tune(conf.get("tune"), strict=False), c.clean_waf(conf.get("waf"), strict=False)
     for raw in resp["sites"]:
         site = c.clean_site(raw)
         if not on:
             site["options"]["guard"] = "off"
+        files.update({f"{PAGES}/{name}": text for name, text in c.page_files(site).items()})
         has = cert_info(site["domain"]) is not None
         some |= has
         files[f"{SITES}/cdn-{site['domain']}.conf"] = c.render_site(site, has, acme, attack=bool(guard and site["domain"] in guard.s["attack"]),
@@ -704,7 +751,7 @@ def desired_files(resp, guard=None, catch_all=False):
 
 def apply_nginx(files, force_reload=False):
     """Write, test, reload. Restores the previous files if nginx rejects them."""
-    managed = {p for p in glob.glob(SITES + "/cdn-*.conf") if c.MARKER in (read(p) or "")}
+    managed = {p for p in glob.glob(SITES + "/cdn-*.conf") + glob.glob(PAGES + "/*.html") if c.MARKER in (read(p) or "")}
     changes = {}
     for path, text in files.items():
         current = read(path)
@@ -886,6 +933,7 @@ class Agent:
         self.upload = resp.get("want_certs", [])
         s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "jobs", "update")}
         write(STATE, json.dumps(s), 0o600)
+        fetch_lists(self.url, self.cfg["token"], resp.get("lists") or {})
         again = self.apply(resp) or bool(self.upload)
         plan, new = read_json(f"{UPDATE}/plan.json"), resp.get("update")
         if plan and plan["build"] == self.build:
@@ -918,6 +966,7 @@ class Agent:
             self.error = apply_nginx(desired_files(resp, self.guard), changed)
         if not self.error:
             self.applied, self.reload_due = resp["version"], False
+            drop_lists(resp.get("lists") or {})
         self.health.sites = sites
         if primary:
             self.issuer.request(resp.get("issue", []))

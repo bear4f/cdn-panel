@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import cdn_backup
 import cdn_cf
 import cdn_common as c
+import cdn_lists
 import cdn_probe
 import cdn_rules as rules
 import cdn_totp
@@ -48,7 +49,9 @@ OPTION_NAMES = {
     "hotlink_empty": "防盗链", "waf": "攻击拦截", "waf_skip": "攻击拦截", "limits": "限速", "rules": "页面规则", "res_headers": "响应头",
     "req_headers": "请求头", "sec_headers": "安全响应头", "hide_origin": "隐藏源站信息", "host_header": "回源域名", "origin_verify": "源站证书校验",
     "origins": "其他源站", "sticky": "固定源站", "guard": "防刷模式",
-    "xmlrpc_off": "登录保护", "login_limit": "登录保护"}
+    "xmlrpc_off": "登录保护", "login_limit": "登录保护", "geo_mode": "国家和地区", "geo_list": "国家和地区", "geo_act": "国家和地区", "lists": "恶意 IP 名单",
+    "err_page": "错误页", "err_title": "错误页", "err_text": "错误页", "err_html": "错误页", "maint": "维护模式", "maint_title": "维护页", "maint_text": "维护页", "maint_html": "维护页",
+    "rate_kb": "下载限速", "rate_after": "下载限速", "rate_conn": "下载限速"}
 # day_gb: what one machine may send out per day, None = worked out from its monthly allowance; month: stop before the allowance is gone
 GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
 KEEP_LOGS, MAX_LOGS = 7 * 86400, 500_000
@@ -122,11 +125,14 @@ class Store:
         with LOCK:
             return [dict(r) for r in self.db.execute(sql, args)]
 
+    country = staticmethod(lambda ip: "ZZ")  # replaced by the panel; usable as cc(ip) in reports
+
     @contextmanager
     def reader(self):
         """A second connection, so that a long report never holds up the nodes."""
         db = sqlite3.connect(f"file:{quote(self.path)}?mode=ro", uri=True, timeout=15)
         db.row_factory = sqlite3.Row
+        db.create_function("cc", 1, self.country, deterministic=True)
         try:
             yield lambda sql, *args: [dict(r) for r in db.execute(sql, args)]
         finally:
@@ -458,6 +464,8 @@ class Updater:
 class Panel:
     def __init__(self, store):
         self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
+        self.lists = cdn_lists.Lists(store)
+        store.country = lambda ip: self.lists.country.find(ip)
         self.cf, self.backup, self.totp_new = cdn_cf.Failover(self), cdn_backup.Backup(self, LOCK), None
 
     # login
@@ -557,7 +565,7 @@ class Panel:
         self.dns.wake.set()
         return site
 
-    BATCH = ("guard", "waf", "xmlrpc_off", "login_limit", "browser_ttl", "sec_headers", "hide_origin")
+    BATCH = ("guard", "waf", "lists", "xmlrpc_off", "login_limit", "browser_ttl", "rate_kb", "err_page", "maint", "sec_headers", "hide_origin")
 
     def batch(self, raw, actor):
         """The same change for several sites. Everything is checked before anything is stored."""
@@ -903,7 +911,8 @@ class Panel:
                    node["id"])
         primary = next((n for n in nodes if n["is_primary"]), None)
         resp = {"version": self.s.get("version", "0"), "sites": [{k: s[k] for k in SITE_FIELDS} for s in sites],
-                "acme_proxy": None if node["is_primary"] else primary["ip"], "guard": self.guard_for(node)}
+                "acme_proxy": None if node["is_primary"] else primary["ip"], "guard": self.guard_for(node),
+                "lists": self.lists.for_node(any(s["options"]["geo_mode"] != "off" for s in sites))}
         if update := self._update(node, body):
             resp["update"] = update
         self._job_results(node, body.get("jobs") or {})
@@ -1104,7 +1113,7 @@ class Panel:
         names = {n["id"]: n["name"] for n in self.s.all("SELECT id,name FROM nodes")}
         rows = self.s.all("SELECT ip,ts,until,why,domain,node FROM bans WHERE until>? ORDER BY ts DESC, id DESC LIMIT 500", now())
         day = self.s.one("SELECT count(*) n, count(DISTINCT ip) ips FROM bans WHERE ts>?", now() - 86400)
-        return {"now": now(), "conf": self.guard(), "bans": [{**r, "node": names.get(r["node"], "手动" if r["node"] is None else "—")} for r in rows], "day": day,
+        return {"now": now(), "conf": self.guard(), "bans": [{**r, "cc": self.s.country(r["ip"]), "node": names.get(r["node"], "手动" if r["node"] is None else "—")} for r in rows], "day": day,
                 "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"], "free": self.free_ips()}
 
     def ban(self, raw, actor):
@@ -1206,6 +1215,8 @@ class Panel:
         for key, col in (("ip", "ip=?"), ("method", "method=?"), ("cache", "cache=?")):
             if q.get(key):
                 where, args = where + [col], args + [q[key].strip()]
+        if q.get("cc"):
+            where, args = where + ["cc(ip)=?"], args + ["ZZ" if q["cc"] == "ZZ" else c.clean_country(q["cc"])]
         if q.get("path"):
             where, args = where + ["instr(lower(path||'?'||query),lower(?))"], args + [q["path"].strip()]
         if q.get("status"):
@@ -1217,7 +1228,7 @@ class Panel:
             where.append({"blocked": "blocked=1", "logged": "act<>'' AND blocked=0", "bot": "bot=1", "human": "bot=0"}[q["act"]])
         skip = c.clean_int(q.get("skip", 0), 0, 100000, "页数")
         with self.s.reader() as read:
-            rows = read(f"SELECT *, (SELECT name FROM nodes WHERE nodes.id=requests.node) node_name FROM requests WHERE {' AND '.join(where)} "
+            rows = read(f"SELECT *, cc(ip) cc, (SELECT name FROM nodes WHERE nodes.id=requests.node) node_name FROM requests WHERE {' AND '.join(where)} "
                         "ORDER BY ts DESC, id DESC LIMIT 101 OFFSET ?", *args, skip)
         return {"rows": [{k: v for k, v in r.items() if k not in ("domain", "page", "node")} for r in rows[:100]], "more": len(rows) > 100}
 
@@ -1239,7 +1250,8 @@ class Panel:
             refs = read(f"SELECT ref, count(*) n {base} AND page AND NOT bot GROUP BY ref ORDER BY n DESC LIMIT 5000", *args)
             out = {**total, "online": online, "hours": hours, "series": [hourly.get(t) or {"t": t, "a": 0, "b": 0} for t in range(start, now() + 1, 3600)],
                    "pages": top("path", "page AND NOT bot"), "errors": top("status||' '||path", "status>=400 AND blocked=0"),
-                   "ips": top("ip", "1", 15, ", sum(blocked) blocked, sum(status>=400) bad, max(ua) ua, max(bot) bot"),
+                   "ips": top("ip", "1", 15, ", cc(ip) cc, sum(blocked) blocked, sum(status>=400) bad, max(ua) ua, max(bot) bot"),
+                   "countries": read(f"SELECT cc(ip) k, sum(n) n, count(*) ips, sum(blocked) blocked FROM (SELECT ip, count(*) n, sum(blocked) blocked {base} GROUP BY ip) GROUP BY k ORDER BY n DESC, k LIMIT 300", *args),
                    "acts": top("act||CASE WHEN blocked THEN '|1' ELSE '|0' END", "act<>''"),
                    "bot_uas": top("ua", "bot"), "status": top("status/100", "1")}
         browsers, devices, sources = {}, {}, {}
@@ -1275,12 +1287,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send(self, status, body, ctype="application/json", headers=()):
+    def send(self, status, body, ctype="application/json", headers=(), policy=None):
         data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
         self.send_response(status)
         base = [("Content-Type", ctype + "; charset=utf-8"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
                 ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY"),
-                ("Content-Security-Policy", CSP)]
+                ("Content-Security-Policy", policy or CSP)]
         for k, v in base + list(headers):
             self.send_header(k, v)
         self.end_headers()
@@ -1365,6 +1377,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 raise ApiError(401, "节点凭证无效")
             return self.send(200, p.sync(token, self.body(8 << 20)))
+        if path in ("/api/node/list/country", "/api/node/list/bad") and method == "GET":
+            auth, data = self.headers.get("Authorization", ""), p.lists.packed.get(path.rsplit("/", 1)[1])
+            if not auth.startswith("Bearer ") or not p.s.one("SELECT 1 FROM nodes WHERE token_hash=?", sha(auth[7:])):
+                raise ApiError(401, "节点凭证无效")
+            if not data:
+                raise ApiError(404, "还没有这份名单")
+            return self.send(200, data, "application/gzip")
         if not path.startswith("/api/"):
             raise ApiError(404, "页面不存在")
 
@@ -1403,7 +1422,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def authed(self, path, method, query, session):
         p, actor = self.panel, "管理员"
-        data = self.body(cdn_backup.PACKED * 3 // 2 if path == "/api/backup/restore" else 65536) if method in ("POST", "PUT", "DELETE") else {}
+        most = cdn_backup.PACKED * 3 // 2 if path == "/api/backup/restore" else 1 << 18 if path.startswith("/api/sites/") else 65536
+        data = self.body(most) if method in ("POST", "PUT", "DELETE") else {}
         parts = [unquote(x) for x in path.split("/")[2:]]
         ok = {"ok": True}
         match (method, *parts):
@@ -1498,6 +1518,18 @@ class Handler(BaseHTTPRequestHandler):
                 p.add_job(domain, data, actor)
             case ("POST", "sites", domain, "dev"):
                 p.dev_mode(domain, c.clean_bool(data.get("on")), actor)
+            case ("GET", "sites", domain, "page", kind) if kind in ("down", "maint"):
+                # the page as visitors get it, kept away from everything that belongs to the panel
+                return self.send(200, c.page(p.site(domain), kind).encode(), "text/html", policy="sandbox; default-src https: data: 'unsafe-inline'")
+            case ("GET", "lists"):
+                return self.send(200, p.lists.view())
+            case ("PUT", "lists"):
+                if said := p.lists.save(data):
+                    p.s.event(actor, "修改恶意 IP 名单：" + "；".join(said))
+            case ("POST", "lists", "refresh"):
+                p.lists.refresh()
+            case ("POST", "lists", "find"):
+                return self.send(200, p.lists.find(data.get("ip")))
             case ("GET", "guard"):
                 return self.send(200, p.guard_view())
             case ("GET", "rules"):
@@ -1547,6 +1579,7 @@ def serve():
     Handler.panel.dns.start()
     Handler.panel.probe.start()
     Handler.panel.backup.start()
+    Handler.panel.lists.start()
     Handler.panel.cf.start()
     host, port = LISTEN.rsplit(":", 1)
     ThreadingHTTPServer.request_queue_size = 64

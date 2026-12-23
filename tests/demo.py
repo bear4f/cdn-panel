@@ -4,8 +4,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 d = tempfile.mkdtemp()
 os.environ.update(CDN_DB=d + "/demo.db", CDN_DEV="1", CDN_LISTEN="127.0.0.1:9455", CDN_URL="https://panel.example.com")
-import cdn_panel as P
-s = P.Store(); p = P.Panel(s); s.set("password", P.hash_password("demo-preview-only"))
+import cdn_panel as P, cdn_lists as L
+s = P.Store(); p = P.Panel(s)
+# small made-up lists: nothing is downloaded here
+num = L.number
+p.lists.store("country", "".join(f"{num(f'203.0.113.{a}')} {num(f'203.0.113.{b}')} {cc}\n" for a, b, cc in ((0, 39, "CN"), (40, 52, "US"), (53, 60, "HK"), (61, 66, "TW"), (67, 74, "SG"), (75, 80, "RU"), (81, 85, "DE"))) + "".join(f"{4 * 10**9 + i} {4 * 10**9 + i} {cc}\n" for i, cc in enumerate("JP KR GB FR IN BR CA AU VN TH MY ID NL MO".split())))
+import ipaddress
+p.lists.store("bad", L.merge_bad({"drop": {ipaddress.IPv4Network("203.0.113.76/30")}, "ipsum": {ipaddress.IPv4Network("203.0.113.44/32")}}))
+p.lists.state = {k: dict(at=P.now() - ago, tried=P.now(), count=n, error="") for k, ago, n in (("country", 90000, 308221), ("drop", 7200, 1767), ("ipsum", 7200, 3866))}
+def no_net(url): raise OSError("demo")
+p.lists.fetch = no_net; s.set("password", P.hash_password("demo-preview-only"))
 for n, ip, r in (("新加坡 1", "192.0.2.1", "新加坡"), ("东京 1", "192.0.2.2", "日本"), ("香港 1", "192.0.2.3", "香港")): p.add_node(dict(name=n, ip=ip, region=r), "管理员")
 for x, h, port, prof in (("shop.example.com", "198.51.100.5", 8080, "wordpress"), ("app.example.com", "198.51.100.6", 80, "app"), ("chat.example.com", "198.51.100.6", 12889, "app")): p.save_site(dict(domain=x, origin_host=h, origin_port=port, cache_profile=prof), "管理员")
 now = P.now(); v = s.get("version"); random.seed(4)
@@ -40,7 +48,7 @@ class Hub(BaseHTTPRequestHandler):
 hub = ThreadingHTTPServer(("127.0.0.1", 9456), Hub); threading.Thread(target=hub.serve_forever, daemon=True).start()
 s.set("probe_url", "http://127.0.0.1:9456"); s.run("UPDATE nodes SET probe_id=id WHERE id<3"); p.probe.fetch(); P.Panel = lambda store: p
 dom = "shop.example.com"; rows = []
-s.run("UPDATE sites SET options=? WHERE domain=?", json.dumps(C.clean_options(dict(waf="block", ip_deny=["203.0.113.80"], hotlink=True, hotlink_allow=["example.com"], limits=[dict(path="/wp-login.php", n=10)], rules=[dict(path="/old/*", action="redirect301", value="/new/$1"), dict(path="/about", action="cache", value=2)],
+s.run("UPDATE sites SET options=? WHERE domain=?", json.dumps(C.clean_options(dict(waf="block", geo_mode="deny", geo_list=["RU"], rate_kb=5120, rate_conn=4, ip_deny=["203.0.113.80"], hotlink=True, hotlink_allow=["example.com"], limits=[dict(path="/wp-login.php", n=10)], rules=[dict(path="/old/*", action="redirect301", value="/new/$1"), dict(path="/about", action="cache", value=2)],
     res_headers=[dict(name="X-Robots-Tag", value="noarchive")], origins=[dict(host="198.51.100.7", port=8080, backup=True)]))), dom)
 h = json.loads(s.one("SELECT health FROM nodes WHERE id=1")["health"]); h[dom]["list"] = [dict(addr="198.51.100.5:8080", code=0, error="连接超时"), dict(addr="198.51.100.7:8080", code=200, ms=412)]; s.run("UPDATE nodes SET health=? WHERE id=1", json.dumps(h))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Version/18.0 Mobile Safari/604.1", "Mozilla/5.0 (Linux; Android 14) Mobile MicroMessenger/8.0", "Mozilla/5.0 (Macintosh) Version/17 Safari/605.1.15")
@@ -49,6 +57,7 @@ for i in range(6000):
     if r < .55: row = ("GET", random.choice(("/", "/", "/about", "/shop/", "/blog/hello-world/", "/2026/一篇标题很长很长的中文文章/")), "", 200, 24000, random.randrange(80, 900), "", random.choice(("", "https://www.google.com/", "https://www.baidu.com/", "https://shop.example.com/")), u, "", 0)
     elif r < .85: row = ("GET", "/wp-content/themes/a/style.css", "ver=6.4", 200, 9000, 2, random.choice(("HIT", "HIT", "MISS")), "https://shop.example.com/", u, "", 0)
     elif r < .93: row = ("GET", random.choice(("/.env", "/.git/config", "/backup.sql")), "", 403, 150, 0, "", "", "python-requests/2.31", "waf-file", 1)
+    elif r < .945: ip, row = f"203.0.113.{random.randrange(75, 80)}", ("GET", "/", "", 403, 150, 0, "", "", u, random.choice(("country", "badip")), 1)
     elif r < .96: row = ("POST", "/wp-login.php", "", 429, 160, 0, "", "", "curl/8.0", "rate", 1)
     else: row = ("GET", "/missing-page", "token=***", random.choice((404, 404, 502)), 900, 210, "", "", "Go-http-client/1.1", "", 0)
     rows.append([t, dom, ip, *row, "HTTP/2.0"])
@@ -64,7 +73,7 @@ for i, name, extra in ((4, "首尔 1", dict(build="old", version="1.1.9")), (5, 
     s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", P.sha(str(i)), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
 st["version"] = C.VERSION; s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st)); s.run("UPDATE nodes SET applied=?", s.get("version"))
 P.UPDATES = d; Path(d, "ready").touch()
-P.Updater.fetch = lambda self, url, accept="": "1.5.0" if url.endswith("VERSION") else "a" * 40
+P.Updater.fetch = lambda self, url, accept="": "1.6.0" if url.endswith("VERSION") else "a" * 40
 def pretend():
     tried = set()
     while True:
@@ -77,7 +86,7 @@ def pretend():
             with P.LOCK: p._update(n, dict(update=told, stats={}))
         if os.path.exists(p.updater.request):
             os.remove(p.updater.request)
-            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.4.0"))); time.sleep(wait)
+            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.6.0"))); time.sleep(wait)
 threading.Thread(target=pretend, daemon=True).start()
 P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"], "blog.example.com": []}.get(d, ["192.0.2.1"])
 # failover and backups: a pretend Cloudflare where one domain has already been moved off the machine that is offline

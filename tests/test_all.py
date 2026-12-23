@@ -4,7 +4,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 TMP = Path(tempfile.mkdtemp())
 os.environ.update(CDN_DB=str(TMP / "p.db"), CDN_URL="https://panel.example.com", CDN_DEV="1")
-import cdn_agent as A, cdn_common as C, cdn_panel as P, cdn_probe as Q, cdn_rules as R
+import cdn_agent as A, cdn_common as C, cdn_lists as L, cdn_panel as P, cdn_probe as Q, cdn_rules as R
 
 BIN = TMP / "bin"; BIN.mkdir()
 def tool(name, body):
@@ -26,6 +26,7 @@ def use(root):
     A.SITES, A.HTTP_CONF = r + "/etc/nginx/sites-enabled", r + "/etc/nginx/conf.d/cdn-http.conf"
     A.LOG, A.LIVE = r + "/var/log/nginx/cdn-stats.log", r + "/etc/letsencrypt/live"
     A.NGINX_CONF, A.CATCH_ALL = r + "/etc/nginx/nginx.conf", A.SITES + "/cdn-0-catch-all.conf"
+    A.LISTS, A.PAGES = r + "/etc/nginx/cdn-lists", r + "/etc/nginx/cdn-pages"
     A.NODE, A.UPDATE = r + "/opt/cdn-node", r + "/var/lib/cdn-node/update"
     os.makedirs(A.SITES, exist_ok=True); os.makedirs(r + "/var/log/nginx", exist_ok=True)
 
@@ -105,11 +106,12 @@ class Test(unittest.TestCase):
 
     def test_guard_config(self):
         """Normal visitors get wide limits; only an attack, or the setting, adds the browser check."""
+        SITE = {**globals()["SITE"], "options": {"lists": False}}  # the public list may ask for the check at any time
         calm, hot = C.render_site(SITE, True, secret="k"), C.render_site(SITE, True, attack=True, secret="k")
         self.assertIn("rate=20r/s", calm); self.assertNotIn("@cdn_check", calm)
-        self.assertIn("rate=5r/s", hot); self.assertIn("return 418", hot); self.assertIn("location @cdn_check", hot)
-        self.assertEqual(hot, C.render_site({**SITE, "options": {"guard": "strict"}}, True, secret="k"))
-        off = C.render_site({**SITE, "options": {"guard": "off"}}, True, attack=True, secret="k")
+        self.assertIn("rate=5r/s", hot); self.assertIn("return 597", hot); self.assertIn("location @cdn_check", hot)
+        self.assertEqual(hot, C.render_site({**SITE, "options": {"guard": "strict", "lists": False}}, True, secret="k"))
+        off = C.render_site({**SITE, "options": {"guard": "off", "lists": False}}, True, attack=True, secret="k")
         self.assertNotIn("limit_", off); self.assertNotIn("@cdn_check", off)
         with self.assertRaises(ValueError): C.clean_options({"guard": "x"})
         token = re.search(r"\|(\w{32})\\\|", hot)[1]
@@ -217,7 +219,7 @@ class Test(unittest.TestCase):
             with self.assertRaises(ValueError): C.tune(bad)
         self.assertEqual(C.tune({"ban": {"fast": 0}})["ban"]["fast"], 0)
         self.assertEqual(C.tune({"later": {"x": 1}, "auto": 5}), base)  # a newer panel may send more than this version knows
-        conf = C.render_site(SITE, True, secret="k", attack=True, tuned=C.tune({"strict": {"dyn": 7, "check": 0}}))
+        conf = C.render_site({**SITE, "options": {"lists": False}}, True, secret="k", attack=True, tuned=C.tune({"strict": {"dyn": 7, "check": 0}}))
         self.assertIn("rate=7r/s", conf); self.assertNotIn("@cdn_check", conf)
 
     def test_waf_settings(self):
@@ -721,7 +723,7 @@ class Test(unittest.TestCase):
             return re.sub(r"\$\w+", lambda m: value(m[0], env), out.strip('"'))
         uid = C.ident("a.example.com")
         def ask(uri, method="POST", ip="203.0.113.1", ua="Mozilla/5.0 (X11)"):
-            env = {"$uri": uri, "$request_uri": uri, "$request_method": method, "$http_user_agent": ua, "$binary_remote_addr": ip, "$cdn_free": "0", f"$cdn_allow_{uid}": str(int(ip == "198.51.100.9"))}
+            env = {"$uri": uri, "$request_uri": uri, "$request_method": method, "$http_user_agent": ua, "$binary_remote_addr": ip, "$cdn_free": "0", "$cdn_listed": "0", f"$cdn_allow_{uid}": str(int(ip == "198.51.100.9"))}
             return value(f"$cdn_act_{uid}", env), value(f"$cdn_deny_{uid}", env), value(f"$cdn_login_{uid}", env)
         self.assertEqual(ask("/xmlrpc.php")[:2], ("xmlrpc", "1"))
         self.assertEqual(ask("/blog/xmlrpc.php/x", "GET")[:2], ("xmlrpc", "1"))
@@ -736,6 +738,71 @@ class Test(unittest.TestCase):
         self.assertIn("proxy_hide_header Alt-Svc;", conf)
         own = C.render_site({**SITE, "options": {"res_headers": [{"name": "alt-svc", "value": "clear"}]}}, True)
         self.assertIn('add_header alt-svc "clear" always;', own)
+
+    def test_country_and_lists(self):
+        """Public data: refused when it looks wrong, kept when a download fails, taken by nodes only when needed."""
+        num = L.number
+        with self.assertRaises(ValueError): L.read_country(["1.0.0.0,1.0.0.255,AU"])  # far too short
+        for bad in ("0.0.0.0/0", "10.0.0.0/8", "x"):
+            with self.assertRaises(ValueError): L.read_bad("ipsum", bad)
+        many = "".join(f"203.0.{i // 200}.{i % 200}\n" for i in range(0, 100)).replace("203.0.0.", "45.9.1.")
+        drop = "".join(json.dumps({"cidr": f"45.{i // 200}.{i % 200}.0/24"}) + "\n" for i in range(1800, 2200)) + '{"type":"metadata"}\n'
+        self.assertEqual((len(L.read_bad("ipsum", many)), len(L.read_bad("drop", drop))), (100, 400))
+        lists, sent = self.panel.lists, []
+        lists.dir = str(self.root / "lists"); lists.state = {}; lists.packed.clear(); lists.hash.clear()
+        def fetch(url): sent.append(url); return many if "ipsum" in url else drop if "spamhaus" in url else "broken"
+        lists.fetch = fetch; lists.update()
+        self.assertEqual(len(sent), 3); self.assertTrue(lists.state["country"]["error"]); self.assertEqual(lists.state["drop"]["count"], 400)
+        lists.update(); self.assertEqual(len(sent), 3)  # not again so soon
+        old = lists.hash["bad"]; lists.state["drop"].update(at=0, tried=0); lists.fetch = lambda url: "[]"; lists.update()
+        self.assertEqual(lists.hash["bad"], old); self.assertTrue(lists.state["drop"]["error"])
+        lists.store("country", f"{num('203.0.113.0')} {num('203.0.113.99')} RU\n{num('203.0.113.100')} {num('203.0.113.255')} CN\n")
+        again = L.Lists(self.store); again.dir = lists.dir
+        self.assertEqual([self.store.country(ip) for ip in ("203.0.113.5", "203.0.113.200", "1.1.1.1", "::1")], ["RU", "CN", "ZZ", "ZZ"])
+        self.assertEqual(L.merge_bad({"drop": {L.ipaddress.IPv4Network("45.9.0.0/16")}, "ipsum": {L.ipaddress.IPv4Network("45.9.1.2/32"), L.ipaddress.IPv4Network("46.1.1.1/32")}}), "d 45.9.0.0/16\nb 45.9.1.2/32\ni 46.1.1.1/32\n")
+        for name, text in (("country", "1 2 CN; }\n"), ("country", "5 2 CN\n"), ("bad", "d 1.2.3.0/24;\n"), ("bad", "x 1.2.3.4/32\n")):
+            with self.assertRaises(ValueError): C.list_conf(name, text)
+        # the panel's side
+        ck = self.login()
+        self.assertEqual(self.req("PUT", "/api/lists", {"ipsum": "block"}, ck)[0], 200); self.assertEqual(self.req("PUT", "/api/lists", {"ipsum": "x"}, ck)[0], 400); self.assertEqual(self.req("PUT", "/api/lists", {"x": "off"}, ck)[0], 400)
+        self.assertEqual({b["id"]: b["mode"] for b in self.req("GET", "/api/lists", cookie=ck)[1]["bad"]}, {"drop": "block", "ipsum": "block"})
+        self.assertEqual(self.req("POST", "/api/lists/find", {"ip": "203.0.113.7"}, ck)[1], {"ip": "203.0.113.7", "cc": "RU", "on": []}); self.assertEqual(self.req("POST", "/api/lists/find", {"ip": "x"}, ck)[0], 400)
+        self.assertEqual(self.req("GET", "/api/node/list/bad")[0], 401); self.assertEqual(self.req("GET", "/api/lists")[0], 401)
+        # a node takes the bad list at once and the countries only when a site asks for them
+        root, one = self.node("one", "192.0.2.10"); one.sync(); http = root / "etc/nginx/conf.d/cdn-http.conf"
+        names = lambda: sorted(p.name.split("-")[0] for p in (root / "etc/nginx/cdn-lists").glob("*"))
+        self.assertEqual(names(), ["bad"]); self.assertIn("/etc/nginx/cdn-lists/bad-", http.read_text()); self.assertNotIn("cdn-lists/country-", http.read_text())
+        self.panel.save_site({**SITE, "options": {"geo_mode": "deny", "geo_list": ["RU"]}}, "t"); one.sync()
+        self.assertEqual(names(), ["bad", "country"]); self.assertIn("cdn-lists/country-", http.read_text())
+        good = lists.packed["bad"]; lists.packed["bad"] = b"junk"; lists.hash["bad"] = "0" * 64; one.sync()
+        self.assertEqual(names(), ["bad", "country"]); self.assertIsNone(one.error)  # a damaged download changes nothing
+        lists.packed["bad"] = good; lists.store("bad", "d 45.9.0.0/16\n"); one.sync(); self.assertEqual(names(), ["bad", "country"]); self.assertIn("45.9.0.0/16", next((root / "etc/nginx/cdn-lists").glob("bad*")).read_text())
+        self.panel.lists.save({"drop": "off", "ipsum": "off"}); self.store.bump(); one.sync(); self.assertEqual(names(), ["country"])
+        # reports
+        for ip, act in (("203.0.113.5", "country"), ("203.0.113.6", ""), ("203.0.113.200", "")):
+            self.panel._requests(1, [[time.time(), "a.example.com", ip, "GET", "/", "", 403 if act else 200, 10, 1, "", "", "Mozilla/5.0", act, int(bool(act)), "HTTP/2.0"]], {"a.example.com"})
+        self.assertEqual(self.req("GET", "/api/sites/a.example.com/stats?range=24h", cookie=ck)[1]["countries"], [{"k": "RU", "n": 2, "ips": 2, "blocked": 1}, {"k": "CN", "n": 1, "ips": 1, "blocked": 0}])
+        self.assertEqual([r["cc"] for r in self.req("GET", "/api/sites/a.example.com/logs?cc=CN", cookie=ck)[1]["rows"]], ["CN"]); self.assertEqual(self.req("GET", "/api/sites/a.example.com/logs?cc=xx1", cookie=ck)[0], 400)
+
+    def test_geo_pages_rate(self):
+        make = lambda **o: C.render_site({**SITE, "options": o}, True, secret="k")
+        for bad in ({"geo_mode": "deny"}, {"geo_mode": "x"}, {"geo_mode": "deny", "geo_list": ["RU;"]}, {"geo_act": "x"}, {"err_page": "x"}, {"rate_kb": 5}, {"rate_kb": -1}, {"rate_conn": 101}, {"rate_after": 1025}, {"err_title": "x" * 61}, {"maint_text": "x" * 501}, {"maint_html": "x" * 20001}):
+            with self.assertRaises(ValueError, msg=bad): C.clean_options(bad)
+        plain = make(lists=False, err_page="off")
+        for word in ("cdn_cc", "cdn_listed", "limit_rate", "cdn_down", "cdn_maint", "return 598", "proxy_max_temp"): self.assertNotIn(word, plain)
+        self.assertIn('"0RU" 1;'.replace('"', ""), make(geo_mode="deny", geo_list=["ru"]).replace('"', "")); self.assertIn("return 597", make(geo_mode="only", geo_list=["CN"], geo_act="check", guard="off"))
+        slow = C.render_site({**SITE, "buffering": False, "options": {"rate_kb": 1024, "rate_conn": 2}}, True)
+        self.assertIn("proxy_buffering on;", slow); self.assertIn("limit_rate_after 5m;", slow); self.assertEqual(slow.count("limit_conn_status"), 1)
+        shut = make(maint=True); self.assertLess(shut.index("{ return 403; }"), shut.index("return 598")); self.assertIn("=503 @cdn_maint", shut)
+        site = C.clean_site({**SITE, "options": {"maint": True, "err_title": "<b>$x", "maint_html": "<h1>hi</h1>"}}); files = C.page_files(site)
+        self.assertEqual(sorted(files), ["a.example.com-down.html", "a.example.com-maint.html"]); self.assertIn("&lt;b&gt;$x", files["a.example.com-down.html"]); self.assertNotIn("<b>$x", files["a.example.com-down.html"]); self.assertTrue(files["a.example.com-maint.html"].startswith("<h1>hi</h1>"))
+        # on a node the pages come and go with the setting; the preview cannot touch the panel
+        root, one = self.node("one", "192.0.2.10"); self.panel.save_site({**SITE, "options": {"maint": True}}, "t"); one.sync()
+        have = lambda: sorted(p.name for p in (root / "etc/nginx/cdn-pages").glob("*")); self.assertEqual(have(), ["a.example.com-down.html", "a.example.com-maint.html"])
+        ck = self.login(); s, body, h = self.req("GET", "/api/sites/a.example.com/page/maint", cookie=ck)
+        self.assertEqual(s, 200); self.assertIn("网站维护中".encode(), body); self.assertTrue(h["Content-Security-Policy"].startswith("sandbox;")); self.assertEqual(self.req("GET", "/api/sites/a.example.com/page/maint")[0], 401)
+        self.assertEqual(self.req("PUT", "/api/sites/a.example.com", {"options": {"maint": False, "err_page": "off", "maint_html": "字" * 20000}}, ck)[0], 200); one.sync(); self.assertEqual(have(), [])
+        self.assertEqual(self.req("POST", "/api/batch", {"domains": ["a.example.com"], "action": "set", "set": {"maint": True, "rate_kb": 2048, "lists": False}}, ck)[1], {"count": 1})
 
     def test_batch(self):
         ck = self.login()
