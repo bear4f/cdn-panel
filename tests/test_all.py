@@ -840,6 +840,8 @@ class Test(unittest.TestCase):
         for x in self.panel.backup.files(): self.panel.backup.delete(x["name"], "t")
         # a backup that could not be restored is reported right away, not on the day it is needed
         self.store.run("UPDATE nodes SET ip='x' WHERE ip='192.0.2.2'"); self.panel.backup.make("hand"); self.assertIn("没有通过检查", self.panel.backup.view()["error"])
+        name = self.panel.backup.files()[0]["name"]; self.panel.backup.delete(name, "t"); self.store.run("UPDATE nodes SET ip='192.0.2.2' WHERE ip='x'"); f = TMP / "backups" / name
+        f.write_bytes(self.panel.backup.pack()); self.assertEqual(self.panel.backup.view()["error"], "")  # another file under the same name
         for x in self.panel.backup.files(): self.panel.backup.delete(x["name"], "t")
         self.assertEqual(self.panel.backup.view()["error"], "")
 

@@ -57,6 +57,14 @@ class Backup(threading.Thread):
                 os.unlink(os.path.join(self.dir, old))
         return os.path.basename(path)
 
+    def mark(self, name):
+        """Tells a backup from an earlier one that had the same name."""
+        try:
+            s = os.stat(os.path.join(self.dir, name))
+        except OSError:
+            return name, 0, 0
+        return name, s.st_ino, s.st_mtime_ns
+
     def files(self):
         out = []
         for name in os.listdir(self.dir) if os.path.isdir(self.dir) else []:
@@ -80,13 +88,14 @@ class Backup(threading.Thread):
 
     def view(self):
         files = self.files()
-        if files and files[0]["name"] != self.checked[0]:
+        mark = files and self.mark(files[0]["name"])
+        if files and mark != self.checked[0]:
             try:
                 self.parse(self.read(files[0]["name"]), True)
                 fault = ""
             except (ValueError, OSError) as exc:
                 fault = f"最新的一份备份没有通过检查，可能无法恢复：{exc}"
-            self.checked = (files[0]["name"], fault)
+            self.checked = (mark, fault)
         return {"files": files, "error": self.error or files and self.checked[1] or "", "keep": KEEP}
 
     # ---------- restoring ----------
