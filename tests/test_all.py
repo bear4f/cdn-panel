@@ -93,7 +93,7 @@ class Test(unittest.TestCase):
         self.assertEqual(C.nets("5.5.5.1-5.5.5.3"), ["5.5.5.1/32", "5.5.5.2/31"])
         # defaults keep the visible behaviour of a site exactly as before
         conf = C.render_site({**SITE, "options": {"guard": "off"}}, True)
-        for word in ("add_header Strict", "limit_req", "proxy_hide_header", "expires", "ip_hash", "backup"): self.assertNotIn(word, conf)
+        for word in ("add_header Strict", "limit_req", "proxy_hide_header X", "expires", "ip_hash", "backup"): self.assertNotIn(word, conf)
         self.assertIn('"~^waf" 0;', conf)
         # cleaning twice gives the same result, so panel and node agree
         o = C.clean_options({"rules": [{"path": "/旧/*", "action": "redirect302", "value": "/new/$1"}, {"path": "/p", "action": "cache", "value": 3}], "limits": [{"n": "5"}], "origins": [{"host": "x.com", "port": "81", "backup": "1"}]})
@@ -705,6 +705,214 @@ class Test(unittest.TestCase):
         self.assertEqual(codes, [401] * 5 + [429] * 2)
         self.assertEqual(self.req("POST", "/api/login", {"password": "correct horse 1"}, X_Real_IP="203.0.113.9")[0], 429)
         self.assertEqual(self.req("POST", "/api/login", {"password": "correct horse 1"}, X_Real_IP="203.0.113.10")[0], 200)
+
+    def test_wordpress_login(self):
+        conf = C.render_site({**SITE, "options": {"xmlrpc_off": True, "login_limit": 5, "waf": "log", "guard": "off", "ip_allow": ["198.51.100.9"]}}, True)
+        maps = {name: (key, [r.strip().rstrip(";").rsplit(" ", 1) if not r.strip().startswith("set") else [] for r in body.strip().splitlines()])
+                for key, name, body in re.findall(r"^map (\S.*?) (\$\w+) \{\n(.*?)^\}", conf, re.S | re.M)}
+        def value(var, env):
+            if var in env: return env[var]
+            key, rows = maps[var]
+            key = re.sub(r"\$\w+", lambda m: value(m[0], env), key.strip('"'))
+            out = next((v for k, v in rows if k == "default"), '""')
+            for k, v in rows:
+                k = k.strip('"')
+                if k.startswith("~") and re.search(k.lstrip("~*"), key, re.I if k.startswith("~*") else 0) or k == key != "default": out = v; break
+            return re.sub(r"\$\w+", lambda m: value(m[0], env), out.strip('"'))
+        uid = C.ident("a.example.com")
+        def ask(uri, method="POST", ip="203.0.113.1", ua="Mozilla/5.0 (X11)"):
+            env = {"$uri": uri, "$request_uri": uri, "$request_method": method, "$http_user_agent": ua, "$binary_remote_addr": ip, "$cdn_free": "0", f"$cdn_allow_{uid}": str(int(ip == "198.51.100.9"))}
+            return value(f"$cdn_act_{uid}", env), value(f"$cdn_deny_{uid}", env), value(f"$cdn_login_{uid}", env)
+        self.assertEqual(ask("/xmlrpc.php")[:2], ("xmlrpc", "1"))
+        self.assertEqual(ask("/blog/xmlrpc.php/x", "GET")[:2], ("xmlrpc", "1"))
+        self.assertEqual(ask("/xmlrpc.php", ua="sqlmap/1.0")[:2], ("xmlrpc", "1"))
+        self.assertEqual(ask("/.env")[:2], ("waf-file", "0"))  # still only written to the log
+        for uri, ip in (("/xmlrpc.php", "198.51.100.9"), ("/xmlrpc.phpx", "203.0.113.1"), ("/", "203.0.113.1")): self.assertEqual(ask(uri, ip=ip)[:2], ("", "0"), uri)
+        self.assertEqual([ask("/wp-login.php")[2], ask("/wp-login.php", "GET")[2], ask("/wp-login.php", ip="198.51.100.9")[2], ask("/x")[2]], ["203.0.113.1", "", "", ""])
+        self.assertIn("rate=5r/m;", conf); self.assertIn(f"zone=cdn_login_{uid} burst=4 nodelay;", conf)
+        self.assertIn(f"zone=cdn_login_{uid};", C.render_site({**SITE, "options": {"login_limit": 1}}, True))  # nginx refuses burst=0
+        for v in (-1, 61, "x"):
+            with self.assertRaises(ValueError): C.clean_options({"login_limit": v})
+        self.assertIn("proxy_hide_header Alt-Svc;", conf)
+        own = C.render_site({**SITE, "options": {"res_headers": [{"name": "alt-svc", "value": "clear"}]}}, True)
+        self.assertIn('add_header alt-svc "clear" always;', own)
+
+    def test_batch(self):
+        ck = self.login()
+        for d in ("a", "b", "c"): self.panel.save_site({**SITE, "domain": d + ".example.com"}, "t")
+        def go(**body): return self.req("POST", "/api/batch", body, ck)[:2]
+        two, v = ["a.example.com", "b.example.com", "a.example.com"], self.store.get("version")
+        for body in ({}, {"domains": [], "action": "purge"}, {"domains": two, "action": "x"}, {"domains": two, "action": "set"}, {"domains": two, "action": "set", "set": {"rules": []}},
+                     {"domains": two, "action": "set", "set": {"guard": "x"}}, {"domains": "a.example.com", "action": "purge"}):
+            self.assertEqual(go(**body)[0], 400, body)
+        self.assertEqual(go(domains=two + ["zz.example.com"], action="purge")[0], 404)
+        self.assertEqual((v, {s["cache_version"] for s in self.store.sites()}), (self.store.get("version"), {1}))  # nothing half done
+        self.assertEqual(go(domains=two, action="purge"), (200, {"count": 2}))
+        self.assertEqual([s["cache_version"] for s in self.store.sites()], [2, 2, 1])
+        new = {"xmlrpc_off": True, "login_limit": 5, "waf": "block"}
+        self.assertEqual(go(domains=two, action="set", set=new), (200, {"count": 2}))
+        self.assertEqual(go(domains=two, action="set", set=new), (200, {"count": 0}))
+        self.assertEqual([s["options"]["login_limit"] for s in self.store.sites()], [5, 5, 0])
+        self.assertIn("登录保护", self.store.one("SELECT text FROM events ORDER BY id DESC")["text"])
+
+    def test_two_step(self):
+        T = P.cdn_totp
+        rfc = T.base64.b32encode(b"12345678901234567890").decode()
+        self.assertEqual([T.code(rfc, t // 30) for t in (59, 1111111109, 1234567890, 2000000000)], ["287082", "081804", "005924", "279037"])
+        self.assertEqual((T.verify(rfc, "287082", now=59), T.verify(rfc, "287082", now=89), T.verify(rfc, "287082", now=119), T.verify(rfc, "287082", last=1, now=59)), (1, 1, None, None))
+        for n, side in ((17, 21), (32, 25), (106, 37)):
+            m = T.qr("x" * n); self.assertEqual((len(m), {len(r) for r in m}), (side, {side})); self.assertEqual(m[0][:8], "11111110")
+        with self.assertRaises(ValueError): T.qr("x" * 107)
+        ck, other, pw = self.login(), self.login(), {"password": "correct horse 1"}
+        self.assertEqual(self.req("POST", "/api/totp/start", {"password": "no"}, ck)[0], 403)
+        self.assertEqual(self.req("POST", "/api/totp/on", {"code": "123456"}, ck)[0], 400)
+        s = self.req("POST", "/api/totp/start", pw, ck)[1]["secret"]
+        step = int(time.time()) // 30
+        self.assertEqual(self.req("POST", "/api/totp/on", {"code": T.code(s, step)}, other)[0], 400)  # started in another browser
+        self.assertEqual(self.req("POST", "/api/totp/on", {"code": T.code(s, step + 50)}, ck)[0], 400)
+        self.assertFalse(self.store.get("totp"))
+        code, r = T.code(s, step), None
+        r = self.req("POST", "/api/totp/on", {"code": code}, ck)[1]
+        self.assertEqual((len(r["codes"]), self.req("GET", "/api/events", cookie=other)[0], self.req("GET", "/api/totp", cookie=ck)[1]), (8, 401, {"on": True, "left": 8}))
+        dump = json.dumps(self.store.all("SELECT * FROM settings")); self.assertFalse([x for x in r["codes"] if x in dump])
+        def go(ip, **b): x = self.req("POST", "/api/login", {**pw, **b}, X_Real_IP=ip); return x[0], x[1].get("ok"), x[1].get("need"), "Set-Cookie" in x[2]
+        self.assertEqual(go("203.0.113.1"), (200, False, "code", False))
+        self.assertEqual(go("203.0.113.1", code=code)[0], 401)  # used already
+        self.assertEqual(go("203.0.113.1", code=T.code(s, step + 1)), (200, True, None, True))
+        self.assertEqual(self.req("POST", "/api/login", {"password": "x", "code": "123456"}, X_Real_IP="203.0.113.2")[1]["error"], "密码不对")
+        rec = r["codes"][0]
+        self.assertEqual(go("203.0.113.3", code=rec[:5] + " " + rec[5:])[1], True); self.assertEqual(go("203.0.113.3", code=rec)[0], 401)
+        # asking without a code in between does not reset the count of wrong codes
+        self.assertEqual([go("203.0.113.4", **({"code": "000000"} if i % 2 else {}))[0] for i in range(7)], [200, 401, 200, 401, 200, 429, 429])
+        self.assertEqual(self.req("DELETE", "/api/totp", pw, ck)[0], 403)
+        self.assertEqual(self.req("DELETE", "/api/totp", {**pw, "code": r["codes"][1]}, ck)[0], 200)
+        self.assertEqual((go("203.0.113.5")[1], self.store.get("totp_codes")), (True, None))
+
+    def test_backup(self):
+        B, ck, pw = P.cdn_backup, self.login(), {"password": "correct horse 1"}
+        root, agent = self.node("sg", "192.0.2.1"); self.panel.add_node({"name": "us", "ip": "192.0.2.2", "limit_gb": 500}, "t"); self.store.run("UPDATE nodes SET probe_id='我的 VPS (1)' WHERE ip='192.0.2.2'")
+        for d in ("a", "b"): self.panel.save_site({**SITE, "domain": d + ".example.com", "options": {"login_limit": 5}}, "t")
+        pem = {"fp": "ab" * 32, "fullchain": "-----BEGIN CERTIFICATE-----\nx", "privkey": "-----BEGIN PRIVATE KEY-----\nx"}
+        self.store.run("INSERT INTO certs VALUES('a.example.com',?,?,?)", *pem.values())
+        self.store.set("cf_token", "t" * 40); self.store.set("cf", json.dumps({"on": True, "sites": ["a.example.com", "b.example.com"]})); self.store.set("totp", "SECRET"); self.store.set("probe_url", "http://10.0.0.1"); self.store.set("probe_private", 1)
+        self.panel.rules_save({"values": {"ban": {"scans": 9}}}, "t"); self.panel.guard_save({"day_gb": 7, "allow": ["203.0.113.0/24"]}, "t")
+        self.assertEqual(self.req("POST", "/api/backup", {}, ck)[0], 200)
+        r = self.req("GET", "/api/backup", cookie=ck)[1]; name = r["files"][0]["name"]; self.assertEqual(r["error"], "")
+        f = TMP / "backups" / name
+        self.assertEqual((stat.S_IMODE(f.stat().st_mode), stat.S_IMODE(f.parent.stat().st_mode)), (0o600, 0o700))
+        self.assertEqual(self.req("POST", "/api/backup/file", {"name": name, "password": "x"}, ck)[0], 403)
+        self.assertEqual(self.req("POST", "/api/backup/file", {"name": "../p.db", **pw}, ck)[0], 400)
+        data = self.req("POST", "/api/backup/file", {"name": name, **pw}, ck)[1]
+        self.assertEqual(data, f.read_bytes())
+        text = B.gzip.decompress(data).decode(); raw = json.loads(text)
+        for word in ("SECRET", self.store.get("password")): self.assertNotIn(word, text)
+        # changed since: a removed, c added, another cache number, node joined again
+        self.panel.delete_site("a.example.com", "t"); self.panel.save_site({**SITE, "domain": "c.example.com"}, "t"); self.panel.purge("b.example.com", "t"); self.panel.rules_save({"values": {"ban": {"scans": 20}}}, "t")
+        self.store.run("UPDATE nodes SET token_hash=?, last_seen=5 WHERE ip='192.0.2.1'", "c" * 64); v = int(self.store.get("version"))
+        up = {"data": P.base64.b64encode(data).decode(), **pw}
+        self.assertEqual(self.req("POST", "/api/backup/restore", {**up, "password": "x"}, ck)[0], 403)
+        s, r, _ = self.req("POST", "/api/backup/restore", up, ck)
+        self.assertEqual((s, r.get("sites"), r.get("nodes"), r.get("cf")), (200, 2, 2, True), r)
+        self.assertEqual([(x["domain"], x["cache_version"], x["options"]["login_limit"]) for x in self.store.sites()], [("a.example.com", 1, 5), ("b.example.com", 2, 5)])
+        n = self.store.one("SELECT * FROM nodes WHERE ip='192.0.2.1'"); self.assertEqual((n["token_hash"], n["last_seen"], n["is_primary"]), ("c" * 64, 5, 1))
+        self.assertEqual((self.store.get("totp"), self.store.get("probe_private"), self.panel.cf.conf()["on"], self.panel.cf.conf()["sites"]), ("SECRET", "0", False, ["a.example.com", "b.example.com"]))
+        self.assertEqual((self.panel.rules()[0]["ban"]["scans"], self.panel.guard()["day_gb"]), (9, 7))
+        self.assertGreater(int(self.store.get("version")), v); self.assertEqual(self.store.one("SELECT fp FROM certs")["fp"], "ab" * 32)
+        self.assertTrue(self.panel.sync and self.req("GET", "/api/overview", cookie=ck)[0] == 200)
+        self.assertEqual({x["kind"] for x in self.panel.backup.files()}, {"hand", "before"})
+        # broken or hostile files change nothing
+        was = self.store.all("SELECT * FROM sites") + self.store.all("SELECT * FROM nodes")
+        def twist(**t): return B.gzip.compress(json.dumps({**raw, "tables": {**raw["tables"], **t}}).encode())
+        node, site = raw["tables"]["nodes"][0], raw["tables"]["sites"][0]
+        for bad in (b"", b"x", data[:-20], B.gzip.compress(b"{}"), B.gzip.compress(b"[" * 100), B.gzip.compress(json.dumps({**raw, "format": 9}).encode()), B.gzip.compress(b" " * (B.OPEN + 9)),
+                    twist(sites=[{**site, "domain": "a.com;}"}]), twist(sites=[{**site, "origin_host": "127.0.0.1"}]), twist(sites=[{**site, "origin_host": "192.0.2.2"}]), twist(sites=[site, site]), twist(sites=[{}]),
+                    twist(nodes=[{**node, "ip": "10.0.0.1; x"}]), twist(nodes=[{**node, "token_hash": "x"}]), twist(settings={"waf": "[]"}), twist(settings={"cf_token": "a b"}), twist(certs=[{"domain": "a.example.com", "fp": "../x", "fullchain": "x", "privkey": "x"}])):
+            with self.assertRaises(ValueError): self.panel.backup.restore(bad, "t")
+        self.assertEqual(was, self.store.all("SELECT * FROM sites") + self.store.all("SELECT * FROM nodes"))
+        # onto an empty panel, by command line; the numbers of nodes and rounds go on from there
+        other = P.Panel(P.Store(str(self.root / "new" / "p.db"))); other.backup.restore(data, "t", trusted=True)
+        self.assertEqual([n["token_hash"] for n in other.s.all("SELECT token_hash FROM nodes ORDER BY id")], [n["token_hash"] for n in raw["tables"]["nodes"]])
+        self.assertEqual((int(other.s.get("version")), other.s.get("probe_private")), (raw["rev"] + 1, "1"))
+        self.assertGreater(other.add_node({"name": "x", "ip": "192.0.2.9"}, "t")["id"], 2); other.s.db.close()
+        for _ in range(12): self.panel.backup.make("hand")
+        self.assertEqual(sum(x["kind"] == "hand" for x in self.panel.backup.files()), 10)
+        self.assertEqual(self.req("DELETE", "/api/backup/" + self.panel.backup.files()[0]["name"], {}, ck)[0], 200)
+        for x in self.panel.backup.files(): self.panel.backup.delete(x["name"], "t")
+        # a backup that could not be restored is reported right away, not on the day it is needed
+        self.store.run("UPDATE nodes SET ip='x' WHERE ip='192.0.2.2'"); self.panel.backup.make("hand"); self.assertIn("没有通过检查", self.panel.backup.view()["error"])
+        for x in self.panel.backup.files(): self.panel.backup.delete(x["name"], "t")
+        self.assertEqual(self.panel.backup.view()["error"], "")
+
+    def test_failover(self):
+        F, f, ck = P.cdn_cf, self.panel.cf, self.login()
+        d, A1, B1, C1 = "a.example.com", "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        self.panel.save_site({**SITE, "domain": d}, "t")
+        for name, ip in (("sg", A1), ("de", B1), ("us", C1)): self.panel.add_node({"name": name, "ip": ip}, "t")
+        zone, clock, calls, open_, off, dead = "f" * 32, [1e6], [], {A1, B1, C1}, set(), set()
+        dns = {}
+        def put(*ips): dns.clear(); dns.update({f"{i:032x}": {"id": f"{i:032x}", "type": "A", "name": d, "content": ip, "ttl": 60, "proxied": True, "comment": "mine"} for i, ip in enumerate(ips, 1)})
+        def api(token, method, path, body=None):
+            self.assertEqual(token, "t" * 40); calls.append(method)
+            if path.startswith("zones?"): return {"result": [{"name": "example.com", "id": zone}, {"name": "com.example.com", "id": "e" * 32}]}
+            base, _, rest = path.partition("/dns_records"); self.assertEqual(base, "zones/" + zone)
+            if method == "GET": return {"result": [dict(r) for r in dns.values()]}
+            if method == "PATCH": dns[rest[1:]].update(body)
+            if method == "DELETE": del dns[rest[1:]]
+            if method == "POST": i = f"{len(calls) + 99:032x}"; dns[i] = {"id": i, **body}
+            return {"success": True}
+        view = self.panel.nodes_view
+        def nodes():
+            out = view()
+            for n in out: n.update(joined=True, online=n["ip"] not in off, certs={d: {}}, stats={"nginx": True, "guard": {"stop": "day"} if n["ip"] in dead else {}}, health={d: {"code": 200}})
+            return out
+        self.panel.nodes_view = nodes; f.call, f.reach = api, lambda ip, domain: ip in open_
+        real, F.time = F.time, type("T", (), {"time": staticmethod(lambda: clock[0])})
+        self.addCleanup(setattr, F, "time", real)
+        f.started = clock[0]
+        def ips(): return sorted(r["content"] for r in dns.values())
+        def run(minutes):
+            for _ in range(int(minutes * 2)): clock[0] += 30; f.round()
+        put(A1)
+        for body, code in (({"on": True}, 400), ({"token": "a b"}, 400), ({"token": "t" * 40, "on": True}, 400), ({"token": "t" * 40, "on": True, "sites": ["zz.com"]}, 400), ({"token": "t" * 40, "on": True, "sites": [d], "wait": 1}, 400)):
+            self.assertEqual(self.req("PUT", "/api/cf", body, ck)[0], code, body)
+        self.assertFalse(self.store.get("cf_token"))
+        self.assertEqual(self.req("PUT", "/api/cf", {"token": "t" * 40, "on": True, "sites": [d]}, ck)[0], 200)
+        self.assertNotIn("t" * 40, json.dumps(self.req("GET", "/api/cf", cookie=ck)[1]) + json.dumps(self.store.all("SELECT * FROM events")))
+        self.assertEqual(self.req("POST", "/api/cf/check", {}, ck)[1], [{"domain": d, "records": [{"ip": A1, "node": "sg", "proxied": True}], "ok": True, "why": ""}])
+        # calm: Cloudflare is not even asked
+        calls.clear(); run(10); self.assertEqual(calls, [])
+        # the node's own program is silent but the site still opens: nothing moves
+        off.add(A1); run(10); self.assertEqual((ips(), set(calls)), ([A1], {"GET"})); self.assertIn("还能正常打开", f.notes[d])
+        # short trouble: nothing moves
+        off.clear(); run(3); open_.discard(A1); off.add(A1); run(2.5); self.assertEqual(ips(), [A1])
+        run(1.5); self.assertEqual(len(ips()), 1); self.assertNotIn(A1, ips()); r = next(iter(dns.values()))
+        self.assertEqual((r["ttl"], r["proxied"], r["comment"], len(dns)), (60, True, "mine", 1))
+        self.assertIn("sg 离线", self.req("GET", "/api/cf", cookie=ck)[1]["moved"][d]["why"])
+        # back only after it has been well for a while, and only when it really opens
+        off.clear(); run(14); self.assertNotEqual(ips(), [A1]); run(2); self.assertNotEqual(ips(), [A1]); open_.add(A1); run(1); self.assertEqual((ips(), f.view()["moved"]), ([A1], {}))
+        # changed by hand meanwhile: stays as the user wants it
+        off.add(A1); open_.discard(A1); run(5); self.assertNotEqual(ips(), [A1]); put(C1, B1); off.clear(); open_.add(A1); run(20); self.assertEqual((ips(), f.view()["moved"]), ([B1, C1], {}))
+        # two records, one breaks: it is taken out, later put back with its settings
+        off.add(C1); open_.discard(C1); run(5); self.assertEqual(ips(), [B1]); off.clear(); open_.add(C1); run(17); self.assertEqual(ips(), [B1, C1])
+        self.assertEqual({(r["ttl"], r["proxied"], r["comment"]) for r in dns.values()}, {(60, True, "mine")})
+        # records of somebody else, or everything down: hands off
+        put(A1, "203.0.113.5"); off.add(A1); open_.discard(A1); run(5); self.assertEqual(ips(), [A1, "203.0.113.5"])
+        put(A1); off.update((B1, C1)); open_.clear(); run(9); self.assertEqual(ips(), [A1])
+        # out of traffic counts unless switched off, and the button moves back at once
+        off.clear(); open_.update((A1, B1, C1)); run(9); self.panel.cf.save({"spent": False}, "t"); dead.add(A1); run(9); self.assertEqual(ips(), [A1])
+        self.panel.cf.save({"spent": True, "back": False}, "t"); f.since = {}; run(9); self.assertNotEqual(ips(), [A1])
+        dead.clear(); run(30); self.assertNotEqual(ips(), [A1])
+        self.assertEqual(self.req("POST", "/api/cf/back", {"domain": d}, ck)[0], 200); self.assertEqual(ips(), [A1]); self.assertEqual(self.req("POST", "/api/cf/back", {"domain": d}, ck)[0], 400)
+        # not more than a few moves a day
+        for _ in range(9):
+            here = ips()[0]; off.clear(); open_.update((A1, B1, C1)); run(3); off.add(here); open_.discard(here); run(5)
+        self.assertEqual(len(f.state()[d]["times"]), F.DAILY); self.assertIn("今天已经切换", f.notes[d])
+        # right after a restart nothing is known yet
+        f.started, f.since = clock[0], {}; calls.clear(); run(2.5); self.assertEqual(calls, [])
+        def refuse(*a, **k): raise F.CfError("连不上 Cloudflare 的接口")
+        clock[0] += 90000; f.call = refuse; run(6); self.assertIn("连不上", f.notes[d])
+        self.assertEqual(self.req("DELETE", "/api/cf", {}, ck)[0], 200); self.assertEqual((self.store.get("cf_token"), f.conf()["on"]), ("", False))
+        self.panel.delete_site(d, "t"); f.round()
 
     def test_sites(self):
         ck = self.login()

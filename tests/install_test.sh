@@ -46,6 +46,13 @@ for i in $(seq 30); do cdnctl list | grep -q '在线' && break; sleep 2; done
 cdnctl list | tee /dev/stderr | grep -q '在线'
 cdn-panel node-update
 
+step "settings backup by command"
+cdnctl backup | grep '已备份到'; cdnctl backup - > /root/settings.gz; gzip -t /root/settings.gz
+[ "$(stat -c %a /var/lib/cdn-panel/backups)" = 700 ]
+cdnctl restore - < /root/settings.gz | grep '1 个节点'; cdnctl totp-off
+no cdnctl restore - < /etc/passwd
+sleep 25; cdnctl list | grep -q '在线'
+
 step "update: nothing to do, then a new version, then a broken one"
 cdn-panel update --yes | grep '已经是最新版'
 cp -a "$CDN_SRC" /root/next; echo 9.9.9 > /root/next/VERSION; echo "# next" >> /root/next/cdn_agent.py

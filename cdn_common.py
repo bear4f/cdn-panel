@@ -9,7 +9,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.3.0"  # same as the VERSION file
+VERSION = "1.4.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -84,6 +84,7 @@ DEFAULTS = {
     "waf": "log", "waf_skip": [], "limits": [],
     "rules": [], "res_headers": [], "req_headers": [], "sec_headers": False, "hide_origin": False,
     "host_header": "", "origin_verify": False, "origins": [], "sticky": False, "guard": "auto",
+    "xmlrpc_off": False, "login_limit": 0,
 }
 # Every number behind the protection and the node assignment, with the range the page accepts. The panel stores what
 # differs from the default; nodes check the values again. A page of one site can fire many requests, and a school or a
@@ -331,6 +332,7 @@ def clean_options(raw):
         raise ValueError("攻击拦截的模式不对")
     o["waf_skip"] = clean_list(o["waf_skip"], clean_path, 50, "不检查的路径")
     o["limits"] = clean_rows(o["limits"], clean_limit, 5, "限速规则")
+    o["login_limit"] = clean_int(o["login_limit"], 0, 60, "每分钟登录次数")
     o["rules"] = clean_rows(o["rules"], clean_rule, 20, "页面规则")
     for k, name in (("res_headers", "响应头"), ("req_headers", "请求头")):
         o[k] = clean_rows(o[k], clean_header, 20, name)
@@ -562,7 +564,9 @@ def _guards(site, uid, level, token, tuned, waf):
                   [f'"~*^https?://([^/]+\\.)?{re.escape(d)}(:[0-9]+)?(/|$)" 0' for d in ok])
         media = add("map", "$uri ", "cdn_media", ["default 0", f'"~*{MEDIA}" 1'])
         reason(add("map", f'"{media}{ref}" ', "cdn_hot", ["default 0", '"11" 1']), "hotlink")
-    if o["waf"] != "off":
+    if o["xmlrpc_off"]:
+        reason(add("map", "$uri ", "cdn_rpc", ["default 0", r'"~*/xmlrpc\.php(/|$)" 1']), "xmlrpc")
+    if o["waf"] != "off":  # stays last: its value may be empty
         # own rules come first. `mine` is refused on every site, `own` follows the site's setting like the built-in classes
         own = lambda where: [f'"~*{".*".join(re.escape(p) for p in x["text"].split("*"))}" {"mine" if x["deny"] else "own"}'
                              for x in sorted(waf["own"], key=lambda x: not x["deny"]) if x["where"] == where]
@@ -584,6 +588,11 @@ def _guards(site, uid, level, token, tuned, waf):
         key = add("map", f'"{allow}$uri" ', f"cdn_lk{i}", ['default ""', f'"~*^0.*\\.{STATIC_EXT}$" ""', f'"~{wildcard("0" + r["path"])}" $binary_remote_addr'])
         out.append(f"limit_req_zone {key} zone=cdn_l{i}_{uid}:1m rate={r['n']}r/{r['per']};")
         limits.append(f"    limit_req zone=cdn_l{i}_{uid} burst={max(1, r['n'] * (2 if r['per'] == 's' else 1))} nodelay;\n")
+    if o["login_limit"]:  # only submitting the form counts, opening the page does not
+        n = o["login_limit"]
+        key = add("map", f'"{allow}$request_method:$uri" ', "cdn_login", ['default ""', r'"~*^0POST:.*/wp-login\.php(/|$)" $binary_remote_addr'])
+        out.append(f"limit_req_zone {key} zone=cdn_login_{uid}:1m rate={n}r/m;")
+        limits.append(f"    limit_req zone=cdn_login_{uid}{f' burst={n - 1} nodelay' if n > 1 else ''};\n")
     if limits:
         limits.append("    limit_req_status 429;\n    limit_req_log_level info;\n")
     if check:  # shown in the log, so that addresses which never pass can be blocked
@@ -625,7 +634,8 @@ def _proxy(site):
 
 def _headers(o):
     """Repeated in every location, because nginx drops inherited headers as soon as a location adds its own."""
-    add, hide = {}, []
+    # an origin that offers HTTP/3 means its own port, visitors would try it on the node and wait for nothing
+    add, hide = {}, ["Alt-Svc"]
     if o["hsts_days"]:
         add["Strict-Transport-Security"] = f"max-age={o['hsts_days'] * 86400}"
     if o["upgrade_insecure"]:

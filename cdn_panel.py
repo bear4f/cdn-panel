@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """CDN control panel: web UI + API + node sync. Python standard library only."""
+import base64
 import calendar
 import getpass
 import hashlib
@@ -21,9 +22,12 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import cdn_backup
+import cdn_cf
 import cdn_common as c
 import cdn_probe
 import cdn_rules as rules
+import cdn_totp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("CDN_DB", "/var/lib/cdn-panel/panel.db")
@@ -43,7 +47,8 @@ OPTION_NAMES = {
     "ip_allow": "IP 白名单", "ip_deny": "IP 黑名单", "ua_deny": "浏览器标识黑名单", "hotlink": "防盗链", "hotlink_allow": "防盗链",
     "hotlink_empty": "防盗链", "waf": "攻击拦截", "waf_skip": "攻击拦截", "limits": "限速", "rules": "页面规则", "res_headers": "响应头",
     "req_headers": "请求头", "sec_headers": "安全响应头", "hide_origin": "隐藏源站信息", "host_header": "回源域名", "origin_verify": "源站证书校验",
-    "origins": "其他源站", "sticky": "固定源站", "guard": "防刷模式"}
+    "origins": "其他源站", "sticky": "固定源站", "guard": "防刷模式",
+    "xmlrpc_off": "登录保护", "login_limit": "登录保护"}
 # day_gb: what one machine may send out per day, None = worked out from its monthly allowance; month: stop before the allowance is gone
 GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
 KEEP_LOGS, MAX_LOGS = 7 * 86400, 500_000
@@ -453,6 +458,61 @@ class Updater:
 class Panel:
     def __init__(self, store):
         self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
+        self.cf, self.backup, self.totp_new = cdn_cf.Failover(self), cdn_backup.Backup(self, LOCK), None
+
+    # login
+    def confirm(self, ip, password):
+        """The login password again, before something that could be misused in an open browser."""
+        self.limiter.attempt(ip)
+        if not check_password(self.s.get("password"), str(password or "")):
+            raise ApiError(403, "登录密码不对")
+        self.limiter.clear(ip)
+
+    def second(self, given):
+        """Checks a code from the app, or a recovery code, which then is used up."""
+        given = re.sub(r"[\s-]", "", str(given or ""))
+        with LOCK:
+            if re.fullmatch(r"[0-9]{6}", given):
+                step = cdn_totp.verify(self.s.get("totp"), given, int(self.s.get("totp_last") or 0))
+                if step:
+                    self.s.set("totp_last", step)
+                return bool(step)
+            left = json.loads(self.s.get("totp_codes") or "[]")
+            if re.fullmatch(r"[0-9]{10}", given) and sha(given) in left:
+                left.remove(sha(given))
+                self.s.set("totp_codes", json.dumps(left))
+                self.s.event("管理员", f"用掉一个恢复码，还剩 {len(left)} 个")
+                return True
+        return False
+
+    def totp_start(self, session):
+        if self.s.get("totp"):
+            raise ApiError(409, "两步验证已经开启")
+        secret = cdn_totp.new_secret()
+        self.totp_new = {"secret": secret, "session": session, "until": now() + 600}
+        return {"secret": secret, "qr": cdn_totp.qr(cdn_totp.uri(secret, urlsplit(PUBLIC_URL).hostname or "panel"))}
+
+    def totp_on(self, given, session, actor):
+        new = self.totp_new
+        if not new or new["session"] != session or new["until"] < now():
+            raise ApiError(400, "时间太久了，请重新开始")
+        step = cdn_totp.verify(new["secret"], re.sub(r"\s", "", str(given or "")))
+        if not step:
+            raise ApiError(400, "验证码不对。请确认手机时间准确，再输入最新的 6 位数字")
+        codes = [f"{secrets.randbelow(10**10):010d}" for _ in range(8)]
+        with LOCK:
+            for k, v in (("totp", new["secret"]), ("totp_last", step), ("totp_codes", json.dumps([sha(x) for x in codes]))):
+                self.s.set(k, v)
+            self.s.run("DELETE FROM sessions WHERE hash<>?", sha(session))
+            self.s.event(actor, "开启两步验证")
+        self.totp_new = None
+        return {"codes": codes}
+
+    def totp_off(self, actor):
+        with LOCK:
+            for k in ("totp", "totp_last", "totp_codes"):
+                self.s.run("DELETE FROM settings WHERE key=?", k)
+            self.s.event(actor, "关闭两步验证")
 
     # sites
     def site(self, domain):
@@ -496,6 +556,32 @@ class Panel:
             self.s.event(actor, f"{'修改' if old else '添加'}域名 {site['domain']}" + (f"（{'、'.join(changed)}）" if changed else ""))
         self.dns.wake.set()
         return site
+
+    BATCH = ("guard", "waf", "xmlrpc_off", "login_limit", "browser_ttl", "sec_headers", "hide_origin")
+
+    def batch(self, raw, actor):
+        """The same change for several sites. Everything is checked before anything is stored."""
+        domains, action = raw.get("domains"), raw.get("action")
+        if not isinstance(domains, list) or not 0 < len(domains) <= 500 or not all(isinstance(d, str) for d in domains):
+            raise ApiError(400, "请先选择域名")
+        domains = list(dict.fromkeys(domains))
+        with LOCK:
+            sites = [self.site(d) for d in domains]
+            if action == "purge":
+                for d in domains:
+                    self.purge(d, actor)
+                return {"count": len(domains)}
+            new = raw.get("set")
+            if action != "set" or not isinstance(new, dict) or not new or not set(new) <= set(self.BATCH):
+                raise ApiError(400, "请选择要修改的内容")
+            changes = [(s["domain"], o) for s in sites if (o := c.clean_options({**s["options"], **new})) != s["options"]]
+            for d, o in changes:
+                self.s.run("UPDATE sites SET options=? WHERE domain=?", json.dumps(o), d)
+            if changes:
+                self.s.bump()
+                names = "、".join(dict.fromkeys(OPTION_NAMES[k] for k in self.BATCH if k in new))
+                self.s.event(actor, f"批量修改 {len(changes)} 个域名（{names}）：" + "、".join(d for d, _ in changes[:10]) + (" 等" if len(changes) > 10 else ""))
+            return {"count": len(changes)}
 
     def delete_site(self, domain, actor):
         with LOCK:
@@ -1108,7 +1194,7 @@ class Panel:
                           "cert_error": next((n["cert_errors"][d] for n in nodes if d in n["cert_errors"]), None),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
-        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule,
+        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(),
                 "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
@@ -1173,7 +1259,7 @@ class Panel:
 
 
 # ---------- HTTP ----------
-STATIC = {"/": ("web/index.html", "text/html"), "/app.js": ("web/app.js", "text/javascript"),
+STATIC = {"/": ("web/index.html", "text/html"), "/app.js": ("web/app.js", "text/javascript"), "/theme.js": ("web/theme.js", "text/javascript"),
           "/style.css": ("web/style.css", "text/css"), "/icon.svg": ("web/icon.svg", "image/svg+xml"),
           "/cdn_agent.py": ("cdn_agent.py", "text/plain"), "/cdn_common.py": ("cdn_common.py", "text/plain"),
           "/cdn-panel.sh": ("install.sh", "text/plain")}
@@ -1244,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as exc:
             self.send(exc.status, {"error": str(exc)})
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            known = type(exc) in (ValueError, cdn_probe.ProbeError) and re.search("[一-龥]", str(exc))
+            known = type(exc) in (ValueError, cdn_probe.ProbeError, cdn_cf.CfError) and re.search("[一-龥]", str(exc))
             self.send(400, {"error": str(exc) if known else "提交的内容不完整或格式不对"})
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             self.close_connection = True
@@ -1296,6 +1382,11 @@ class Handler(BaseHTTPRequestHandler):
             p.limiter.attempt(ip)
             if not check_password(stored, str(data.get("password", ""))):
                 raise ApiError(401, "密码不对")
+            if p.s.get("totp"):  # the try stays counted until the code is right as well
+                if not str(data.get("code") or "").strip():
+                    return self.send(200, {"ok": False, "need": "code"})
+                if not p.second(data["code"]):
+                    raise ApiError(401, "验证码不对，或者已经用过")
             p.limiter.clear(ip)
             p.seen_admin(ip)
             token = secrets.token_urlsafe(32)
@@ -1312,7 +1403,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def authed(self, path, method, query, session):
         p, actor = self.panel, "管理员"
-        data = self.body(65536) if method in ("POST", "PUT", "DELETE") else {}
+        data = self.body(cdn_backup.PACKED * 3 // 2 if path == "/api/backup/restore" else 65536) if method in ("POST", "PUT", "DELETE") else {}
         parts = [unquote(x) for x in path.split("/")[2:]]
         ok = {"ok": True}
         match (method, *parts):
@@ -1332,13 +1423,57 @@ class Handler(BaseHTTPRequestHandler):
                 p.s.set("password", hash_password(str(data.get("new", ""))))
                 p.s.run("DELETE FROM sessions WHERE hash<>?", sha(session))
                 p.s.event(actor, "修改登录密码")
+            case ("GET", "totp"):
+                return self.send(200, {"on": bool(p.s.get("totp")), "left": len(json.loads(p.s.get("totp_codes") or "[]"))})
+            case ("POST", "totp", "start"):
+                p.confirm(self.ip(), data.get("password"))
+                return self.send(200, p.totp_start(session))
+            case ("POST", "totp", "on"):
+                return self.send(200, p.totp_on(data.get("code"), session, actor))
+            case ("DELETE", "totp"):
+                ip = self.ip()
+                p.limiter.attempt(ip)
+                if not check_password(p.s.get("password"), str(data.get("password", ""))) or p.s.get("totp") and not p.second(data.get("code")):
+                    raise ApiError(403, "密码或验证码不对")
+                p.limiter.clear(ip)
+                p.totp_off(actor)
+            case ("GET", "backup"):
+                return self.send(200, p.backup.view())
+            case ("POST", "backup"):
+                p.backup.make("hand")
+                p.s.event(actor, "手动备份")
+            case ("POST", "backup", "file"):
+                p.confirm(self.ip(), data.get("password"))
+                content = p.backup.read(data.get("name"))
+                p.s.event(actor, f"下载备份 {data['name']}")
+                return self.send(200, content, "application/gzip")
+            case ("POST", "backup", "restore"):
+                p.confirm(self.ip(), data.get("password"))
+                if data.get("name"):
+                    return self.send(200, p.backup.restore(p.backup.read(data["name"]), actor, trusted=True))
+                try:
+                    content = base64.b64decode(str(data.get("data") or ""), validate=True)
+                except ValueError:
+                    raise ApiError(400, "文件没有完整上传，请再试一次") from None
+                return self.send(200, p.backup.restore(content, actor))
+            case ("DELETE", "backup", name):
+                p.backup.delete(name, actor)
+            case ("GET", "cf"):
+                return self.send(200, p.cf.view())
+            case ("PUT", "cf"):
+                p.cf.save(data, actor)
+            case ("DELETE", "cf"):
+                p.cf.off(actor)
+            case ("POST", "cf", "check"):
+                return self.send(200, p.cf.check())
+            case ("POST", "cf", "back"):
+                p.cf.back(str(data.get("domain", "")), actor)
+            case ("POST", "batch"):
+                return self.send(200, p.batch(data, actor))
             case ("GET", "update"):
                 return self.send(200, p.updater.view("again" in query))
             case ("POST", "update"):
-                p.limiter.attempt(self.ip())
-                if not check_password(p.s.get("password"), str(data.get("password", ""))):
-                    raise ApiError(403, "登录密码不对")
-                p.limiter.clear(self.ip())
+                p.confirm(self.ip(), data.get("password"))
                 p.updater.start(c.clean_bool(data.get("nodes")))
                 p.s.event(actor, "更新面板")
             case ("POST", "nodes", "update"):
@@ -1411,6 +1546,8 @@ def serve():
             pass
     Handler.panel.dns.start()
     Handler.panel.probe.start()
+    Handler.panel.backup.start()
+    Handler.panel.cf.start()
     host, port = LISTEN.rsplit(":", 1)
     ThreadingHTTPServer.request_queue_size = 64
     server = ThreadingHTTPServer((host, int(port)), Handler)
@@ -1430,7 +1567,10 @@ cdnctl node-add <名称> <IP> [地区] 添加节点，输出接入命令
 cdnctl node-code <编号>           重新生成接入命令
 cdnctl node-primary <编号>
 cdnctl node-update [编号]         更新全部节点或一台节点的程序
-cdnctl probe <探针网址|off>       从探针读取每台机器的剩余流量"""
+cdnctl probe <探针网址|off>       从探针读取每台机器的剩余流量
+cdnctl backup [文件|-]            备份域名、节点、证书和设置（- 表示写到标准输出）
+cdnctl restore <文件|->           恢复备份，恢复前会自动备份现在的设置
+cdnctl totp-off                   关闭两步验证（手机丢失时用）"""
 
 
 def cli(args):
@@ -1503,6 +1643,25 @@ def cli(args):
                 p.probe.accept(rows)
                 p.s.event(actor, f"接入探针 {urlsplit(url).netloc}（{cdn_probe.KINDS[kind]}）")
             print(f"已识别为{cdn_probe.KINDS[kind]}，{len(rows)} 台机器")
+        case ["backup"]:
+            print("已备份到", os.path.join(p.backup.dir, p.backup.make("hand")))
+        case ["backup", "-"]:
+            sys.stdout.buffer.write(p.backup.pack())
+        case ["backup", path]:
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(p.backup.pack())
+            print("已备份到", path)
+        case ["restore", path]:
+            if path == "-":
+                content = sys.stdin.buffer.read(cdn_backup.PACKED + 1)
+            else:
+                with open(path, "rb") as f:
+                    content = f.read(cdn_backup.PACKED + 1)
+            done = p.backup.restore(content, actor, trusted=True)
+            print(f"已恢复 {done['sites']} 个域名、{done['nodes']} 个节点。恢复前的设置存为 {done['saved']}" + ("。故障切换已暂停，需要时在面板里重新打开" if done["cf"] else ""))
+        case ["totp-off"]:
+            p.totp_off(actor)
+            print("两步验证已关闭，现在只用密码登录")
         case _:
             print(USAGE)
 
@@ -1514,5 +1673,7 @@ if __name__ == "__main__":
             cli(sys.argv[1:])
         except (ApiError, ValueError) as exc:
             raise SystemExit(str(exc)) from None
+        except OSError as exc:
+            raise SystemExit(f"打不开文件 {exc.filename}：{exc.strerror}") from None
     else:
         serve()

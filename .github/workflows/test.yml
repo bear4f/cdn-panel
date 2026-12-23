@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -S warning -e SC1111 install.sh install-node.sh deploy/install-panel.sh
-      - run: node --check web/app.js
+      - run: node --check web/app.js && node --check web/theme.js
       - run: /usr/bin/python3 -B -m unittest tests.test_all
       - run: sudo systemctl stop apache2 nginx || true
       - run: sudo THROWAWAY=1 bash tests/install_test.sh

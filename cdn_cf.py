@@ -1,0 +1,304 @@
+"""Moves a domain's A records at Cloudflare away from a node that stopped working, and back once it has recovered.
+
+Careful on purpose: a record is only touched when every A record of the domain points at one of our nodes, the panel has
+seen the trouble for a few minutes, the panel itself cannot open the site through the old node and can through the new one.
+"""
+import http.client
+import json
+import re
+import secrets
+import socket
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import quote
+
+import cdn_common as c
+import cdn_rules as rules
+
+API = "https://api.cloudflare.com/client/v4/"
+CONF = {"on": False, "wait": 3, "back": True, "spent": True, "sites": []}
+SETTLE, STEADY, RETURN = 180, 120, 900  # seconds: after the panel starts; before a node may take over; before moving back
+DAILY = 6  # moves per domain in 24 hours, so that a node that keeps failing does not keep the records moving
+STOPPED = "流量到上限，已暂停服务"
+
+
+class CfError(ValueError):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):  # the token must never follow a redirect to another host
+        return None
+
+
+def call(token, method, path, body=None):
+    req = urllib.request.Request(API + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json", "User-Agent": "cdn-panel"})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=15) as r:
+            data = json.loads(r.read(4 << 20))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 401, 403):
+            raise CfError("Cloudflare 不接受这个令牌，请检查令牌是否正确、有没有“区域 读取”和“DNS 编辑”权限") from None
+        raise CfError("Cloudflare 请求太频繁，稍后会再试" if exc.code == 429 else f"Cloudflare 返回错误 {exc.code}") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise CfError("连不上 Cloudflare 的接口") from None
+    if not isinstance(data, dict) or not data.get("success"):
+        raise CfError("Cloudflare 没有接受这次操作")
+    return data
+
+
+def reach(ip, domain, port=443):
+    """Does the site open through this node? Asked for an address that is not in the cache and never needs the browser check."""
+    try:
+        with socket.create_connection((ip, port), timeout=6) as raw, ssl.create_default_context().wrap_socket(raw, server_hostname=domain) as s:
+            s.settimeout(12)
+            s.sendall(f"GET /favicon.ico?cdn-check={secrets.token_hex(6)} HTTP/1.1\r\nHost: {domain}\r\nUser-Agent: cdn-panel\r\nConnection: close\r\n\r\n".encode())
+            m = re.match(rb"HTTP/1\.[01] (\d{3})", s.recv(64))
+            return bool(m) and int(m[1]) not in (502, 503, 504)
+    except (OSError, ValueError):
+        return False
+
+
+class Failover(threading.Thread):
+    call, reach = staticmethod(call), staticmethod(reach)
+
+    def __init__(self, panel):
+        super().__init__(daemon=True)
+        self.p, self.s = panel, panel.s
+        self.lock, self.wake, self.started = threading.Lock(), threading.Event(), time.time()
+        self.zones, self.since, self.notes, self.error = (0, []), {}, {}, ""
+
+    # ---------- settings ----------
+    def conf(self):
+        return {**CONF, **json.loads(self.s.get("cf") or "{}")}
+
+    def state(self):
+        return json.loads(self.s.get("cf_state") or "{}")
+
+    def keep(self, domain, value):
+        state = self.state()
+        state.pop(domain, None)
+        if value:
+            state[domain] = value
+        self.s.set("cf_state", json.dumps(state))
+
+    def save(self, raw, actor):
+        with self.lock:
+            conf, token = self.conf(), str(raw.get("token") or "").strip()
+            for k in ("on", "back", "spent"):
+                if k in raw:
+                    conf[k] = c.clean_bool(raw[k])
+            if "wait" in raw:
+                conf["wait"] = c.clean_int(raw["wait"], 2, 60, "等待时间")
+            if "sites" in raw:
+                known = {s["domain"] for s in self.s.all("SELECT domain FROM sites")}
+                if not isinstance(raw["sites"], list) or not set(map(str, raw["sites"])) <= known:
+                    raise ValueError("选择的域名不对")
+                conf["sites"] = sorted(set(raw["sites"]))
+            if token:
+                if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
+                    raise ValueError("令牌格式不对，请完整复制，不要带空格")
+                self.zones = (0, [])
+                if not self.zone_list(token):
+                    raise CfError("这个令牌看不到任何域名，请在 Cloudflare 里给它加上要管理的域名")
+            if conf["on"] and not (token or self.s.get("cf_token")):
+                raise ValueError("请先填写 Cloudflare 令牌")
+            if conf["on"] and not conf["sites"]:
+                raise ValueError("请至少选择一个域名")
+            if token:
+                self.s.set("cf_token", token)
+            self.s.set("cf", json.dumps(conf))
+            self.s.event(actor, "修改故障切换设置" + ("（更换令牌）" if token else ""))
+            self.error, self.notes = "", {}
+        self.wake.set()
+
+    def off(self, actor):
+        with self.lock:
+            for k in ("cf_token", "cf_state"):
+                self.s.set(k, "")
+            self.s.set("cf", json.dumps({**self.conf(), "on": False}))
+            self.zones, self.notes, self.error = (0, []), {}, ""
+            self.s.event(actor, "删除 Cloudflare 令牌，停用故障切换")
+
+    def moved(self):
+        return {d: {"at": m["at"], "from": sorted(r["content"] for r in m["from"]), "to": m["to"], "why": m["why"]}
+                 for d, x in self.state().items() if (m := x.get("moved"))}
+
+    def view(self):
+        return {"conf": self.conf(), "token_set": bool(self.s.get("cf_token")), "moved": self.moved(), "notes": self.notes, "error": self.error,
+                "sites": [s["domain"] for s in self.s.all("SELECT domain FROM sites ORDER BY created, domain")]}
+
+    # ---------- Cloudflare ----------
+    def zone_list(self, token):
+        if self.zones[0] < time.time() - 600:
+            found = []
+            for page in range(1, 21):
+                rows = self.call(token, "GET", f"zones?per_page=50&page={page}")["result"]
+                found += [(z["name"], z["id"]) for z in rows if re.fullmatch(r"[0-9a-f]{32}", str(z["id"]))]
+                if len(rows) < 50:
+                    break
+            self.zones = (time.time(), found)
+        return self.zones[1]
+
+    def zone(self, token, domain):
+        fits = [z for z in self.zone_list(token) if domain == z[0] or domain.endswith("." + z[0])]
+        if not fits:
+            raise CfError("令牌管不到这个域名")
+        return max(fits, key=lambda z: len(z[0]))[1]
+
+    def records(self, token, domain):
+        path = f"zones/{self.zone(token, domain)}/dns_records"
+        rows = self.call(token, "GET", f"{path}?type=A&per_page=100&name={quote(domain)}")["result"]
+        return path, [r for r in rows if r["type"] == "A" and r["name"] == domain and re.fullmatch(r"[0-9a-f]{32}", str(r["id"]))]
+
+    def check(self):
+        """What the token can see for every site, to show before anything is switched on."""
+        token, names, out = self.s.get("cf_token"), {n["ip"]: n["name"] for n in self.s.all("SELECT ip,name FROM nodes")}, []
+        if not token:
+            raise ValueError("请先填写 Cloudflare 令牌")
+        for s in self.s.all("SELECT domain FROM sites ORDER BY created, domain"):
+            row = {"domain": s["domain"], "records": [], "ok": False, "why": ""}
+            try:
+                found = self.records(token, s["domain"])[1]
+                row["records"] = [{"ip": r["content"], "node": names.get(r["content"]), "proxied": bool(r.get("proxied"))} for r in found]
+                row["why"] = "没有 A 记录" if not found else "" if all(x["node"] for x in row["records"]) else "解析没有全部指向自己的节点，不会自动修改"
+                row["ok"] = not row["why"]
+            except CfError as exc:
+                row["why"] = str(exc)
+            out.append(row)
+        return out
+
+    # ---------- deciding ----------
+    @staticmethod
+    def trouble(node, domain, any_cert, any_origin, spent):
+        """Why visitors cannot use this node. A rejected new configuration is not a reason: the old one still works."""
+        why = rules.blocked({**node, "error": ""}, domain, any_cert, any_origin)
+        if (node["stats"].get("guard") or {}).get("stop"):
+            why = why or STOPPED
+        return why if spent or why not in (rules.SPENT, STOPPED) else None
+
+    def round(self):
+        conf, token = self.conf(), self.s.get("cf_token")
+        if not (conf["on"] and token):
+            self.since = {}
+            return
+        nodes, at, known = self.p.nodes_view(), time.time(), {}
+        sites = {s["domain"] for s in self.s.all("SELECT domain FROM sites WHERE enabled=1")} & set(conf["sites"])
+        for d in sites:
+            any_cert = any(d in n["certs"] for n in nodes if n["online"])
+            any_origin = any(rules.origin_ok(n["health"][d]) for n in nodes if n["online"] and d in n["health"])
+            for n in nodes:
+                why = self.trouble(n, d, any_cert, any_origin, conf["spent"])
+                old = self.since.get((d, n["ip"]))
+                known[d, n["ip"]] = (why, old[1] if old and bool(old[0]) == bool(why) else at)
+        self.since, self.error = known, ""
+        for d in set(self.state()) - {s["domain"] for s in self.s.all("SELECT domain FROM sites")}:
+            self.keep(d, None)
+        if at < self.started + SETTLE:  # nodes are still reporting in after a restart
+            return
+        for d in sorted(sites):
+            try:
+                self.notes[d] = self.site(token, d, nodes, conf, at) or ""
+            except CfError as exc:
+                self.notes[d] = str(exc)
+        self.notes = {d: v for d, v in self.notes.items() if v and d in sites}
+
+    def site(self, token, domain, nodes, conf, at):
+        mine = {n["ip"]: n for n in nodes}
+        bad = {ip for ip in mine if (x := self.since[domain, ip])[0] and at - x[1] >= conf["wait"] * 60}
+        entry = self.state().get(domain) or {}
+        moved = entry.get("moved")
+        home = {r["content"] for r in moved["from"]} if moved else set()
+        rested = moved and all(ip not in mine or not (x := self.since[domain, ip])[0] and at - x[1] >= RETURN for ip in home)
+        if not bad and not (rested and conf["back"]):
+            return
+        path, now = self.records(token, domain)
+        ips = {r["content"] for r in now}
+        if not now or not ips <= set(mine):
+            return "解析没有全部指向自己的节点，没有自动修改"
+        if moved and ips != set(moved["to"]) and not (ips & bad):
+            self.keep(domain, {**entry, "moved": None})
+            if ips != home:
+                self.s.event("自动切换", f"{domain} 的解析已被手动改过，不再自动切回")
+            return
+        down = [r for r in now if r["content"] in bad]
+        if not down:
+            if rested and conf["back"]:
+                return self.home(token, domain, "自动切换")
+            return
+        down = [r for r in down if self.since[domain, r["content"]][0] in (rules.SPENT, STOPPED) or not self.reach(r["content"], domain)]
+        if not down:
+            return "节点状态异常，但网站还能正常打开，暂不切换"
+        times = [t for t in entry.get("times", []) if t > at - 86400]
+        if len(times) >= DAILY:
+            return f"今天已经切换 {DAILY} 次，暂停自动切换，请检查节点"
+        fine = {ip for ip in mine if not (x := self.since[domain, ip])[0] and at - x[1] >= STEADY}
+        stay = {r["content"] for r in now if r not in down}
+        steady = {ip for ip in stay if ip in fine and self.reach(ip, domain)}
+        if steady:
+            swap = []  # another record already works, taking the broken ones out is enough
+        else:
+            tuned = self.p.rules()[0]["plan"]
+            plan = rules.plan(domain, sorted(ips), nodes, tuned)
+            order = plan["want"] + [r["ip"] for r in plan["rows"] if r["ip"] not in plan["want"]]
+            swap = [ip for ip in order if ip in fine and ip not in stay and self.reach(ip, domain)][:max(1, min(len(down), len(plan["want"])))]
+            if not swap:
+                return "节点出问题了，但没有别的节点能打开这个网站"
+        why = "、".join(dict.fromkeys(f"{mine[r['content']]['name']} {self.since[domain, r['content']][0]}" for r in down))
+        keep = ("content", "ttl", "proxied", "comment")
+        first = moved["from"] if moved and ips == set(moved["to"]) else [{k: r[k] for k in keep if r.get(k) is not None} for r in now]
+        to = sorted(stay | set(swap))
+        self.keep(domain, {"times": times + [int(at)], "moved": {"at": int(at), "from": first, "to": to, "why": why}})
+        self.apply(token, path, down, [{"content": ip} for ip in swap])
+        name = lambda ip: mine[ip]["name"] if ip in mine else ip
+        self.s.event("自动切换", f"{domain}：{why}，解析改为 {'、'.join(name(ip) for ip in to)}")
+        self.p.dns.wake.set()
+
+    def apply(self, token, path, old, new):
+        """Turn the records `old` into `new`; changing one in place leaves no moment without an answer."""
+        for r, n in zip(old, new):
+            self.call(token, "PATCH", f"{path}/{r['id']}", n)
+        for n in new[len(old):]:
+            self.call(token, "POST", path, n)
+        for r in old[len(new):]:
+            self.call(token, "DELETE", f"{path}/{r['id']}")
+
+    def home(self, token, domain, actor):
+        entry = self.state().get(domain) or {}
+        moved = entry.get("moved")
+        if not moved:
+            raise CfError("这个域名没有被切换过")
+        names = {n["ip"]: n["name"] for n in self.s.all("SELECT ip,name FROM nodes")}
+        want = {r["content"]: r for r in moved["from"] if r["content"] in names}
+        path, now = self.records(token, domain)
+        if not want or {r["content"] for r in now} != set(moved["to"]):
+            self.keep(domain, {**entry, "moved": None})
+            raise CfError("原来的节点已删除，或解析已被手动改过，不再切回")
+        for ip in want:
+            if not self.reach(ip, domain):
+                raise CfError(f"{names[ip]} 还打不开这个网站，暂不切回")
+        gone = [r for r in now if r["content"] not in want]
+        have = {r["content"] for r in now}
+        self.apply(token, path, gone, [{"type": "A", "name": domain, **r} for ip, r in want.items() if ip not in have])
+        self.keep(domain, {**entry, "moved": None})
+        self.s.event(actor, f"{domain}：解析切回 {'、'.join(names[ip] for ip in want)}")
+        self.p.dns.wake.set()
+
+    def back(self, domain, actor):
+        with self.lock:
+            self.home(self.s.get("cf_token") or "", domain, actor)
+
+    def run(self):
+        while True:
+            try:
+                with self.lock:
+                    self.round()
+            except Exception as exc:  # this thread must survive anything; the journal gets the kind of error only
+                self.error = "检查时出错"
+                print("failover:", type(exc).__name__, flush=True)
+            self.wake.wait(30)
+            self.wake.clear()

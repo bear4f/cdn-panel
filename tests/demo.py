@@ -11,7 +11,7 @@ for x, h, port, prof in (("shop.example.com", "198.51.100.5", 8080, "wordpress")
 now = P.now(); v = s.get("version"); random.seed(4)
 g = 1 << 30
 for i, seen in ((1, now + 86400), (2, now - 1000)):
-    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=?,health=?,certs=? WHERE id=?", str(i), seen, v, json.dumps(dict(load=.32, cpus=2, mem_total=g, mem_used=.8 * g, disk_total=40 * g, disk_used=9 * g, nginx=True)),
+    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=?,health=?,certs=? WHERE id=?", P.sha(str(i)), seen, v, json.dumps(dict(load=.32, cpus=2, mem_total=g, mem_used=.8 * g, disk_total=40 * g, disk_used=9 * g, nginx=True)),
           json.dumps({"shop.example.com": dict(code=200, ms=412), "app.example.com": dict(code=200, ms=530), "chat.example.com": dict(code=0, error="连接超时")}), json.dumps({x: dict(fp="x", expires=now + 80 * 86400) for x in ("shop.example.com", "app.example.com")}), i)
 for hour in range(720):
     t = now // 3600 * 3600 - hour * 3600
@@ -26,7 +26,7 @@ for hour in range(40):
         for i, (isp, ips) in enumerate(C.PING_TARGETS.items()):
             for ip in ips: s.run("INSERT INTO quality VALUES(?,?,?,?,?,?)", t, n, f"{isp}/{ip}", 120, 120 - lost, (120 - lost) * (base + 9 * i))
         for x in ("shop.example.com", "app.example.com"): s.run("INSERT INTO quality VALUES(?,?,?,?,?,?)", t, n, "o:" + x, 60, 60, 60 * (300 + 40 * n))
-s.run("UPDATE nodes SET token_hash='3',last_seen=?,applied=?,limit_gb=500,stats=(SELECT stats FROM nodes WHERE id=1),health=(SELECT health FROM nodes WHERE id=1),certs=(SELECT certs FROM nodes WHERE id=1) WHERE id=3", now + 86400, v)
+s.run("UPDATE nodes SET token_hash=printf('%064d',3),last_seen=?,applied=?,limit_gb=500,stats=(SELECT stats FROM nodes WHERE id=1),health=(SELECT health FROM nodes WHERE id=1),certs=(SELECT certs FROM nodes WHERE id=1) WHERE id=3", now + 86400, v)
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now + n * 86400))
@@ -61,10 +61,10 @@ p.ban(dict(ip="203.0.113.99", hours=168), "管理员")
 # updates: node 1 is current, 4 and 5 can be updated here (5 fails the first time), 3 is too old; the panel "updates" in a few seconds
 for i, name, extra in ((4, "首尔 1", dict(build="old", version="1.1.9")), (5, "法兰克福 1", dict(build="old", version="1.1.9"))):
     p.add_node(dict(name=name, ip=f"192.0.2.{i}", region=""), "管理员")
-    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", str(i), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
+    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", P.sha(str(i)), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
 st["version"] = C.VERSION; s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st)); s.run("UPDATE nodes SET applied=?", s.get("version"))
 P.UPDATES = d; Path(d, "ready").touch()
-P.Updater.fetch = lambda self, url, accept="": "1.4.0" if url.endswith("VERSION") else "a" * 40
+P.Updater.fetch = lambda self, url, accept="": "1.5.0" if url.endswith("VERSION") else "a" * 40
 def pretend():
     tried = set()
     while True:
@@ -80,4 +80,13 @@ def pretend():
             for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.4.0"))); time.sleep(wait)
 threading.Thread(target=pretend, daemon=True).start()
 P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"], "blog.example.com": []}.get(d, ["192.0.2.1"])
+# failover and backups: a pretend Cloudflare where one domain has already been moved off the machine that is offline
+def cloud(token, method, path, body=None):
+    if path.startswith("zones?"): return {"result": [{"name": "example.com", "id": "f" * 32}]}
+    name = path.rpartition("name=")[2]
+    return {"result": [{"id": "a" * 32, "type": "A", "name": name, "content": "203.0.113.200" if name == "chat.example.com" else "192.0.2.1", "ttl": 1, "proxied": name == "shop.example.com"}] if method == "GET" else []}
+p.cf.call, p.cf.reach = cloud, lambda ip, domain: ip != "192.0.2.2"
+s.set("cf_token", "demo-" * 8); s.set("cf", json.dumps({"on": True, "sites": ["app.example.com", "shop.example.com"]}))
+s.set("cf_state", json.dumps({"app.example.com": {"times": [now - 5400], "moved": {"at": now - 5400, "from": [{"content": "192.0.2.2", "ttl": 1, "proxied": False}], "to": ["192.0.2.1"], "why": "东京 1 离线"}}}))
+p.backup.make("hand")
 P.serve()
