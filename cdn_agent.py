@@ -619,7 +619,7 @@ def join(url, code):
             raise SystemExit(f"接入被拒绝（{exc.code}），请在面板重新生成接入命令")
         except urllib.error.URLError as exc:
             if not left or not isinstance(exc.reason, socket.gaierror):
-                raise
+                raise SystemExit(f"连不上面板 {url}：{exc.reason}") from None
             time.sleep(2)
     os.makedirs(os.path.dirname(CONFIG), mode=0o700, exist_ok=True)
     write(CONFIG, json.dumps({"url": url, "token": resp["token"]}), 0o600)

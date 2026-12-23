@@ -15,7 +15,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q >/dev/null; apt-get install -y -q openssl ca-certificates curl python3 iproute2 >/dev/null
 echo "127.0.0.1 $D" >> /etc/hosts
 mkdir -p /etc/letsencrypt/live/$D /root/ca; cd /root/ca
-openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 9 -subj /CN=test-ca 2>/dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 9 -subj /CN=test-ca -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout k -out r -subj /CN=$D 2>/dev/null
 openssl x509 -req -in r -CA ca.crt -CAkey ca.key -CAcreateserial -days 9 -extfile <(echo "subjectAltName=DNS:$D") -out crt 2>/dev/null
 cp ca.crt /usr/local/share/ca-certificates/cdn-test.crt; update-ca-certificates >/dev/null

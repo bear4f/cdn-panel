@@ -256,7 +256,7 @@ do_install() {
 }
 
 set_password() {
-  local n; for n in 1 2 3; do cdnctl passwd </dev/tty && return 0; done
+  local _; for _ in 1 2 3; do cdnctl passwd </dev/tty && return 0; done
   warn "密码还没有设置，之后运行 cdn-panel passwd"
 }
 
