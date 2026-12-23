@@ -9,6 +9,7 @@ const ICON = {
   pulse: 'M3 12h4l3-8 4 16 3-8h4', up: 'M4 16l6-6 4 4 6-7M15 7h5v5', bolt: 'M13 3 5 14h6l-1 7 8-11h-6z',
   plus: 'M12 5v14M5 12h14', ok: 'M5 12l5 5 9-10', warn: 'M12 4 2.5 20h19zM12 10v4M12 17h.01', x: 'M6 6l12 12M18 6 6 18',
   gauge: 'M4 18a9 9 0 1 1 16 0M12 14l4-5', shield: 'M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6zM9 12l2 2 4-4', sync: 'M20 11a8 8 0 0 0-14.5-4L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 4L20 15M20 20v-5h-5', find: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M16 16l5 5', user: 'M12 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8M5 20c1-4 4-5 7-5s6 1 7 5',
+  book: 'M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2v14',
   wait: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 7v5l3 2', back: 'M15 6l-6 6 6 6', out: 'M10 4H5v16h5M15 8l4 4-4 4M19 12H9',
 };
 const PROFILE = { wordpress: 'WordPress（主题、插件、图片）', app: '网页应用（/assets/ 下的文件）', static: '所有静态文件', off: '不缓存' };
@@ -232,7 +233,9 @@ function problems(d) {
   for (const n of d.nodes) {
     if (n.joined && !n.online) out.push(`节点 ${n.name} 离线，最后一次连接是 ${ago(n.last_seen, d.now)}。` + (n.primary && d.nodes.length > 1 ? '它负责申请证书，如果短时间修不好，请把另一台设为主节点。' : ''));
     else if (n.error) out.push(`节点 ${n.name}：${n.error}`);
-    const q = quota(n);
+    const q = quota(n), g = n.stats.guard;
+    if (n.online && g?.stop) out.push(`节点 ${n.name} ${g.stop === 'day' ? `今天的流量用到了上限（${bytes(n.cap)}），已暂停服务，北京时间 0 点恢复。可以在“防护”页面让它今天继续服务。` : '本月流量快用完，已暂停服务。请把 DNS 换到其他节点，或在“防护”页面关闭这项限制。'}`);
+    if (n.online && g?.fault) out.push(`节点 ${n.name} 不能自动封禁 IP：${g.fault}`);
     if (n.joined && n.spent) out.push(`节点 ${n.name} 的流量用到了设定的 ${cutText(n)}${q.limit ? `，只剩 ${bytes(q.left)}` : ''}${q.p?.reset ? `，${day(q.p.reset)} 重置` : ''}。有其他节点可用时，不再给它分配访问。`);
     if (q.p?.expires && q.p.expires_in <= 7) out.push(`节点 ${n.name} ${q.p.expires_in < 0 ? '已经到期' : `还有 ${q.p.expires_in} 天到期`}（${q.p.expires}），请记得续费。`);
   }
@@ -249,13 +252,38 @@ function siteProblems(x) {
   }
   return out;
 }
+// domains being flooded right now -> why
+const flooded = d => { const out = {}; for (const n of d.nodes) if (n.online) for (const [k, v] of Object.entries(n.stats.guard?.attack || {})) out[k] ||= { ...v, node: n.name }; return out; };
+const warnings = d => [...Object.entries(flooded(d)).map(([k, v]) => h('span', {}, h('b', {}, k), ` 正在被大量访问（${v.why}），已自动收紧防护。`, h('a', { href: '#/guard', class: 'strong' }, '查看'))),
+  d.nodes.some(n => n.old && !updating(n)) && h('span', {}, `${d.nodes.filter(n => n.old && !updating(n)).map(n => n.name).join('、')} 的节点程序不是最新版。`, h('a', { href: '#/nodes', class: 'strong' }, '去更新'))].filter(Boolean);
+// updating the program on the nodes: the panel lets one machine at a time do it
+const updating = n => ['wait', 'go'].includes(n.update?.state);
+const manual = () => `bash <(curl -fsSL ${location.origin}/cdn-panel.sh) node-update`;
+const copy = text => navigator.clipboard.writeText(text).then(() => toast('已复制'), () => toast('复制失败，请手动选中', true));
+function updateAll(d) {
+  const joined = d.nodes.filter(n => n.joined), busyOnes = joined.filter(updating), ready = joined.filter(n => n.can_update && !updating(n)), stuck = joined.filter(n => n.old && !n.can_update);
+  if (!joined.length) return null;
+  if (busyOnes.length) return h('button', { class: 'btn', disabled: true }, icon('sync'), `正在更新（剩 ${busyOnes.length} 台）`);
+  if (ready.length) return h('button', { class: 'btn', onclick: () => confirmBox('更新全部节点？', `${ready.length} 台节点会逐台更新到 ${d.version}，网站访问不受影响。某一台更新失败会自动恢复旧版，后面的不再继续。`, '全部更新', () => api('nodes/update', 'POST').then(() => toast('已开始更新')), false) }, icon('sync'), `全部更新（${ready.length}）`);
+  return h('button', { class: 'btn', disabled: true, title: stuck.length ? '旧版节点要先手动更新一次，见下面的卡片' : '' }, icon(stuck.length ? 'warn' : 'ok'), stuck.length ? `${stuck.length} 台需手动更新` : '全部已最新');
+}
+function versionBox(n, d) {
+  if (!n.online && !updating(n)) return null;
+  const u = n.update || {}, v = n.stats.version;
+  const line = h('div', { class: 'row small' }, h('span', { class: 'muted' }, '节点程序'), h('b', {}, v ? 'v' + v : '旧版', !n.old && h('span', { class: 'goodt' }, ' 最新')));
+  if (updating(n)) return [line, h('div', { class: 'upd' }, h('span', { class: 'spin' }), u.state === 'wait' ? '排队等待更新' : `正在更新到 v${d.version}，约半分钟`)];
+  if (!n.old) return line;
+  if (!n.can_update) return [line, h('div', { class: 'upd col' }, h('span', {}, '这台还不支持在面板更新。请登录这台机器，用 root 最后手动运行一次：'), h('div', { class: 'code mono' }, manual()), h('button', { class: 'link', onclick: () => copy(manual()) }, '复制命令'))];
+  const failed = u.state === 'failed';
+  return [line, h('div', { class: 'upd' + (failed ? ' bad' : '') }, h('span', { class: 'wrap' }, failed ? `上次没有更新：${u.message}` : `可以更新到 v${d.version}`), h('button', { class: 'btn', onclick: e => { e.currentTarget.disabled = true; api(`nodes/${n.id}/update`, 'POST').then(() => { toast('已开始更新'); render(true); }, x => { toast(x.message, true); render(true); }); } }, failed ? '重试' : '更新'))];
+}
 // which nodes each domain should use
 const ISP = { telecom: '电信', unicom: '联通', mobile: '移动' };
 const ROLE = { active: ['good', 'ok', '主力'], backup: ['', 'server', '备用'], new: ['warn', 'wait', '观察期'], off: ['bad', 'x', '暂不使用'] };
 const changes = d => d.sites.filter(x => x.plan?.status === 'change' && x.dns !== 'none' && x.dns !== 'other').map(x =>
   h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, h('a', { href: '#/site/' + x.domain, class: 'strong' }, '查看原因')));
 function alerts(d) {
-  const all = [...problems(d).map(t => ['bad', t]), ...changes(d).map(t => ['warn', t])];
+  const all = [...problems(d).map(t => ['bad', t]), ...[...warnings(d), ...changes(d)].map(t => ['warn', t])];
   if (!all.length) return null;
   const list = h('ul', {}, all.map(([k, t], i) => h('li', { class: k, hidden: i > 2 && !state.open }, icon('warn'), h('span', {}, t))));
   const more = all.length > 3 && h('button', { class: 'link', 'aria-expanded': String(!!state.open), onclick: () => { state.open = !state.open; [...list.children].forEach((l, i) => { l.hidden = i > 2 && !state.open; }); more.textContent = state.open ? '收起' : `展开全部 ${all.length} 项`; more.setAttribute('aria-expanded', state.open); } }, state.open ? '收起' : `展开全部 ${all.length} 项`);
@@ -291,7 +319,7 @@ function finder(key, list, text, filters, view) {
 function planCard(x) {
   const p = x.plan;
   if (!p) return null;
-  const say = { ok: '现在的 DNS 符合分配规则，不用调整。', watch: '正在使用的节点还没测满 24 小时，先保持不变。', none: '现在没有可用的节点。', change: `请把 A 记录设为：${p.want.join('、')}` }[p.status];
+  const say = { ok: '现在的 DNS 符合分配规则，不用调整。', watch: `正在使用的节点还没测满 ${state.data.rule.mature} 小时，先保持不变。`, none: '现在没有可用的节点。', change: `请把 A 记录设为：${p.want.join('、')}` }[p.status];
   return h('section', { class: 'card' }, h('h2', {}, '节点分配'), h('p', { class: 'small muted' }, say), h('br'),
     p.rows.map(r => h('div', { class: 'row' }, h('span', {}, h('b', {}, r.name), r.why && h('span', { class: 'small muted' }, h('br'), r.why)),
       h('span', { class: 'actions' }, r.cost != null && h('span', { class: 'small muted' }, `${r.cost} 分`), tag(...ROLE[r.role])))));
@@ -300,15 +328,15 @@ function lines(n) {
   const q = n.quality;
   if (!q || !Object.keys(q.isp).length) return h('p', { class: 'small muted' }, '三网线路测量中，约 5 分钟后有结果');
   return [h('div', { class: 'mini' }, Object.entries(ISP).map(([k, name]) => { const i = q.isp[k]; return h('div', {}, h('span', {}, name), h('b', {}, i ? (i.ms == null ? '不通' : i.ms + ' ms') : '—'), h('span', {}, i ? `丢包 ${i.loss}%` : '')); })),
-    h('div', { class: 'row small' }, h('span', { class: 'muted' }, '线路得分（越低越好）'), h('b', {}, q.hours < 24 ? `${q.score ?? '—'} · 已测 ${q.hours} / 24 小时` : q.score))];
+    h('div', { class: 'row small' }, h('span', { class: 'muted' }, '线路得分（越低越好）'), h('b', {}, q.hours < state.data.rule.mature ? `${q.score ?? '—'} · 已测 ${q.hours} / ${state.data.rule.mature} 小时` : q.score))];
 }
-const rulesCard = () => h('section', { class: 'card' }, h('h2', {}, '分配规则'), h('ol', { class: 'rules' }, [
+const rulesCard = r => h('section', { class: 'card' }, h('div', { class: 'row' }, h('h2', {}, '分配规则'), route().page !== 'guard' && h('a', { href: '#/guard/plan', class: 'strong small' }, '修改')), h('ol', { class: 'rules' }, [
   ['看实测，不看地区', '每台节点每 5 分钟测一次到电信、联通、移动的延迟和丢包。'],
-  ['按较差时段打分', '取最近 3 天里较差的时段，避免白天快、晚上卡。每 1% 丢包加 20 分，离源站远也会加分。分数越低越好。'],
-  ['最好的当主力', '第二台只有差距在 20 分以内才一起用，其余做备用。慢的节点不进 DNS，否则一部分访客会变慢。'],
-  ['新机器先观察 24 小时', '测过一次晚高峰再决定是否启用。'],
+  ['按较差时段打分', `取最近 ${r.window} 小时里较差的时段（第 ${r.worse}% 位置），避免白天快、晚上卡。每 1% 丢包加 ${r.loss} 分，离源站远也会加分。分数越低越好。`],
+  ['最好的当主力', r.active > 1 ? `其他节点只有差距在 ${r.join} 分以内才一起用，最多同时 ${r.active} 台，其余做备用。慢的节点不进 DNS，否则一部分访客会变慢。` : '每个域名只用最好的一台，其余做备用。'],
+  [`新机器先观察 ${r.mature} 小时`, r.mature < 24 ? '观察期短于一天，可能没测到晚高峰，建议至少 24 小时。' : '测过一次晚高峰再决定是否启用。'],
   ['出问题就换', '离线、连不上源站，或流量用到你设定的值，会提示换成备用节点。如果每台的流量都用到了，就先用剩得最多的那台，不让网站打不开。'],
-  ['不频繁切换', '新节点明显更好才建议更换。'],
+  ['不频繁切换', `已在用的节点，差距在 ${r.stay} 分以内就保留。新节点要好 ${r.edge}% 再加 ${r.edge_ms} 分以上才建议更换。`],
   ['增减机器自动重算', '添加、删除、修改机器或更换 IP 后，按同一套规则重新计算，台数和地区不限。换了 IP 的机器重新测量。'],
 ].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b)))));
 const notes = list => list.map(t => h('div', { class: 'note bad' }, icon('warn'), h('span', {}, t)));
@@ -341,20 +369,21 @@ function siteFields(x = {}) {
       field('单次上传上限（MB）', h('input', { name: 'max_upload_mb', type: 'number', min: 1, max: 4096, required: true, value: x.max_upload_mb || 512 }))),
     toggle('buffering', x.buffering ?? true, '响应缓冲', '普通网站开启；需要实时推送的应用关闭')];
 }
-function addSite(d) {
+function addSite(d, domain) {
   const f = form(siteFields(), '添加域名', async v => { const r = v.domain.trim().toLowerCase(); await api('sites', 'POST', v); dl.close(); toast('已添加，正在同步到节点'); location.hash = '#/site/' + r; },
     h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '取消'));
-  const dl = dialog('添加域名', h('p', { class: 'small muted' }, '添加后把域名的 DNS 记录指向节点 IP，HTTPS 证书会自动申请，通常需要一两分钟。'), h('br'), f);
+  const dl = dialog('添加域名', h('p', { class: 'small muted' }, '添加后把域名的 DNS 记录指向节点 IP，HTTPS 证书会自动申请，通常需要几分钟。不需要 TXT 记录。', h('a', { href: '#/help', class: 'strong', onclick: () => dl.close() }, '看图文教程')), h('br'), f);
+  if (domain) f.elements.domain.value = domain;
 }
 function pageSites(d) {
-  return [head('我的域名', '管理域名、源站和缓存规则', h('button', { class: 'btn pri', onclick: () => addSite(d) }, icon('plus'), '添加域名')),
+  return [head('我的域名', '管理域名、源站和缓存规则', h('a', { class: 'btn', href: '#/help' }, icon('book'), '使用教程'), h('button', { class: 'btn pri', onclick: () => addSite(d) }, icon('plus'), '添加域名')),
     d.sites.length ? finder('sites', d.sites, x => x.domain + ' ' + x.origin_host, { ok: ['加速中', x => x.enabled && (x.dns === 'ok' || x.dns === 'partial')], todo: ['需要留意', x => x.enabled && (!['ok', 'unknown'].includes(x.dns) || siteProblems(x).length > 0 || x.plan?.status === 'change')], off: ['已停用', x => !x.enabled] }, x => h('section', { class: 'card lift' }, h('h2', {}, h('a', { href: '#/site/' + x.domain }, x.domain)), siteTags(x, d.now),
       h('div', { class: 'mini' }, h('div', {}, h('span', {}, '请求量'), h('b', {}, num(x.traffic.req))), h('div', {}, h('span', {}, '流量'), h('b', {}, bytes(x.traffic.bytes))), h('div', {}, h('span', {}, '命中率'), h('b', {}, x.traffic.req ? pct(x.traffic.hits, x.traffic.req) : '—'))),
       h('div', { class: 'cardfoot' }, h('span', { class: 'mono muted' }, `${x.origin_host}:${x.origin_port}`), h('a', { class: 'strong go', href: '#/site/' + x.domain }, '管理'))))
       : h('section', { class: 'card empty' }, h('span', { class: 'tile big' }, icon('globe')), h('b', {}, '还没有域名'), '添加后，节点会自动取走配置')];
 }
 const TABS = { '': '概览', stats: '访问分析', logs: '访问日志', cache: '缓存', security: '安全', rules: '规则', origin: '源站与网络' };
-const ACT = { ip: 'IP 黑名单', ua: '标识黑名单', hotlink: '防盗链', rate: '限速', rule: '页面规则', 'waf-file': '探测敏感文件', 'waf-path': '目录穿越', 'waf-sqli': 'SQL 注入', 'waf-xss': '脚本注入', 'waf-rce': '远程执行', 'waf-scan': '扫描工具' };
+const ACT = { ip: 'IP 黑名单', ua: '标识黑名单', hotlink: '防盗链', rate: '限速', rule: '页面规则', 'waf-file': '探测敏感文件', 'waf-path': '目录穿越', 'waf-sqli': 'SQL 注入', 'waf-xss': '脚本注入', 'waf-rce': '远程执行', 'waf-scan': '扫描工具', 'waf-own': '自定义规则', 'waf-mine': '自定义规则', check: '浏览器验证', stop: '流量到上限' };
 const area = (name, list, holder) => h('textarea', { name, rows: Math.min(8, Math.max(3, list.length + 1)), defaultValue: list.join('\n'), placeholder: holder, spellcheck: false });
 const card = (title, sub, ...kids) => h('section', { class: 'card' }, h('h2', {}, title), sub && h('p', { class: 'small muted' }, sub), h('div', { class: 'body' }, ...kids));
 // a list of rows that can be added and removed inside a form
@@ -392,7 +421,7 @@ function siteHome(x, d) {
   const checks = i => (i.list?.length > 1 ? i.list : [i]).map(o => h('div', { class: 'row' }, h('span', { class: 'muted' }, `从 ${i.node}` + (o.addr ? ` 到 ${o.addr}` : '')), h('span', { class: 'right' }, o.code ? `${o.code} · ${o.ms} 毫秒` : o.error || '连不上')));
   return [...notes(siteProblems(x)),
     x.options.dev_until > d.now && h('div', { class: 'note info' }, icon('wait'), h('span', {}, `开发模式已开启，${cn(x.options.dev_until, hm)} 自动结束。期间不使用缓存。`)),
-    x.enabled && !pointed && x.dns !== 'unknown' && h('div', { class: 'note' }, icon('warn'), h('span', {}, ips.length ? `这个域名还没有指向你的节点。请在 DNS 服务商添加 A 记录：${ips.join('、')}（Cloudflare 请选“仅 DNS”）。切换后证书签发前约有一两分钟打不开。` : '现在没有在线的节点。')),
+    x.enabled && !pointed && x.dns !== 'unknown' && h('div', { class: 'note' }, icon('warn'), h('span', {}, ips.length ? `这个域名还没有指向你的节点。请在 DNS 服务商添加 A 记录：${ips.join('、')}（Cloudflare 请选“仅 DNS”）。切换后证书签发前会有几分钟打不开。` : '现在没有在线的节点。', h('a', { href: '#/help', class: 'strong' }, '看图文教程'))),
     h('div', { class: 'split' }, h('div', { class: 'stack' }, h('div', { class: 'grid g3s' }, a, b, c), trend(d)),
       h('div', { class: 'stack' }, planCard(x), card('DNS 与证书', '',
         h('div', { class: 'row' }, h('span', { class: 'muted' }, '当前解析到'), h('span', { class: 'mono right' }, x.dns_ips.join('、') || '—')),
@@ -474,8 +503,8 @@ function siteCache(x, d) {
 function siteSecurity(x) {
   const o = x.options, days = { 0: '关闭', 30: '30 天', 180: '180 天', 365: '1 年' };
   if (!(o.hsts_days in days)) days[o.hsts_days] = o.hsts_days + ' 天';
-  return [siteForm(x, h('div', { class: 'grid g2' },
-    card('攻击拦截', '识别常见的漏洞扫描、SQL 注入和脚本注入', field('模式', select('waf', o.waf, { off: '关闭', log: '只记录，不拦截', block: '拦截' }), '建议先只记录几天，在访问日志里确认没有误判，再改成拦截'), field('不检查的路径', area('waf_skip', o.waf_skip, '/wp-admin/*'), '一行一个，可用 * 表示任意内容')),
+  return [siteForm(x, card('防刷', '所有域名默认开启，不用设置。具体数字、总开关和流量上限在“防护规则”页面', field('模式', select('guard', o.guard, { auto: '自动（推荐）', strict: '一直严格', off: '关闭' }), '自动：平时只限制明显过快的 IP，被大量访问时自动变严格，平静一段时间后恢复。一直严格：限制更紧，访客第一次打开网页要先通过约 1 秒的浏览器验证，App 和接口调用可能受影响')), h('div', { class: 'grid g2' },
+    card('攻击拦截', '识别常见的漏洞扫描、SQL 注入和脚本注入。攻击类型和自定义规则在“防护规则”页面', field('模式', select('waf', o.waf, { off: '关闭', log: '只记录，不拦截', block: '拦截' }), '建议先只记录几天，在访问日志里确认没有误判，再改成拦截'), field('不检查的路径', area('waf_skip', o.waf_skip, '/wp-admin/*'), '一行一个，可用 * 表示任意内容')),
     card('IP 名单', '白名单优先，且不受攻击拦截和限速影响', field('黑名单', area('ip_deny', o.ip_deny, '1.2.3.4\n1.2.3.0/24\n1.2.3.4-1.2.3.9'), '一行一个，支持单个 IP、网段和范围'), field('白名单', area('ip_allow', o.ip_allow, '你自己的固定 IP'))),
     card('防盗链', '不让其他网站直接引用你的图片和文件', toggle('hotlink', o.hotlink, '开启防盗链', '本站和下面的域名可以引用'), field('允许引用的域名', area('hotlink_allow', o.hotlink_allow, 'example.com'), '自动包含子域名'), toggle('hotlink_empty', o.hotlink_empty, '允许没有来源的请求', '直接打开图片、部分 App 不带来源，建议保持开启')),
     card('浏览器标识黑名单', '拦截指定的爬虫或工具', field('包含以下文字就拦截', area('ua_deny', o.ua_deny, 'SemrushBot\nAhrefsBot'), '一行一个，不分大小写，至少 3 个字符'))),
@@ -505,7 +534,7 @@ function meter(name, used, all, text, key = '') {
 }
 function showCode(r) {
   const d = dialog('接入新机器', h('p', { class: 'muted' }, '在新机器上用 root 运行下面这条命令。1 小时内有效，只能用一次。支持 Debian 和 Ubuntu，80 和 443 端口需要空闲。'), h('div', { class: 'code mono' }, r.command),
-    h('p', { class: 'small muted' }, '接入后先不用改 DNS。面板会测量这台机器的三网线路，满 24 小时后告诉你它适合当主力还是备用。'),
+    h('p', { class: 'small muted' }, '接入后先不用改 DNS。面板会测量这台机器的三网线路，测满后告诉你它适合当主力还是备用。'),
     h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => navigator.clipboard.writeText(r.command).then(() => toast('已复制'), () => toast('复制失败，请手动选中', true)) }, '复制命令'), h('button', { class: 'btn pri', onclick: () => { d.close(); render(true); } }, '完成')));
 }
 // monthly allowance of one machine: from the probe when linked, else our own count against the limit typed in
@@ -600,17 +629,188 @@ function editNode(n, d) {
 }
 function pageNodes(d) {
   const code = n => api(`nodes/${n.id}/code`, 'POST').then(showCode, e => toast(e.message, true));
-  return [head('自建节点', '所有节点都会同步配置，访客走哪台由下面的规则决定', h('button', { class: 'btn', onclick: () => probeBox(d) }, icon('gauge'), '探针流量', h('i', { class: 'dot' + (!d.probe.on ? '' : d.probe.error ? ' bad' : ' good') })), h('button', { class: 'btn pri', onclick: () => editNode() }, icon('plus'), '添加节点')),
+  return [head('自建节点', '所有节点都会同步配置，访客走哪台由下面的规则决定', h('button', { class: 'btn', onclick: () => probeBox(d) }, icon('gauge'), '探针流量', h('i', { class: 'dot' + (!d.probe.on ? '' : d.probe.error ? ' bad' : ' good') })), updateAll(d), h('button', { class: 'btn pri', onclick: () => editNode() }, icon('plus'), '添加节点')),
     ...notes(d.nodes.filter(n => n.error).map(n => `${n.name}：${n.error}`)),
     d.nodes.length ? finder('nodes', d.nodes, n => `${n.name} ${n.ip} ${n.region}`, { use: ['正在使用', n => d.sites.some(x => x.enabled && x.dns_ips.includes(n.ip))], on: ['在线', n => n.online], todo: ['需要留意', n => !n.online || !!n.error || n.spent] }, n => {
       const x = n.stats, uses = d.sites.filter(i => i.enabled && i.dns_ips.includes(n.ip)).length;
       return h('section', { class: 'card lift' }, h('div', { class: 'row' }, h('h2', {}, n.name), nodeTag(n)), h('p', { class: 'mono muted' }, n.ip), h('div', { class: 'tags' }, uses > 0 && tag('good', 'bolt', `正在服务 ${uses} 个域名`), n.region && h('span', { class: 'tag' }, n.region), n.primary && h('span', { class: 'tag' }, '主节点 · 负责申请证书')),
         n.joined ? [quotaBox(n), h('br'), lines(n), h('br'), meter('CPU 负载', x.load || 0, x.cpus, `${(x.load ?? 0).toFixed(2)} / ${x.cpus ?? '—'} 核`, n.id), meter('内存', x.mem_used || 0, x.mem_total, `${bytes(x.mem_used || 0)} / ${bytes(x.mem_total || 0)}`, n.id), meter('硬盘', x.disk_used || 0, x.disk_total, `${bytes(x.disk_used || 0)} / ${bytes(x.disk_total || 0)}`, n.id),
-          h('div', { class: 'row small' }, h('span', { class: 'muted' }, '最近连接'), h('b', {}, ago(n.last_seen, d.now))), h('div', { class: 'row small' }, h('span', { class: 'muted' }, 'Nginx'), h('b', {}, x.nginx ? '运行中' : '未运行'))]
+          h('div', { class: 'row small' }, h('span', { class: 'muted' }, '最近连接'), h('b', {}, ago(n.last_seen, d.now))), h('div', { class: 'row small' }, h('span', { class: 'muted' }, 'Nginx'), h('b', {}, x.nginx ? '运行中' : '未运行')), versionBox(n, d)]
           : h('p', { class: 'muted' }, '还没有接入。请在这台机器上运行接入命令。'),
         h('div', { class: 'cardfoot' }, h('span', { class: 'actions' }, h('button', { class: 'link', onclick: () => editNode(n, d) }, '修改'), h('button', { class: 'link', onclick: () => n.joined ? confirmBox('重新接入这台机器？', '用于重装系统或更新节点程序。运行新命令前，节点照常工作。', '生成命令', () => code(n), false) : code(n) }, '接入命令'), !n.primary && n.online && h('button', { class: 'link', onclick: () => confirmBox('设为主节点？', `以后由 ${n.name} 负责申请和续期证书。`, '设为主节点', () => api(`nodes/${n.id}/primary`, 'POST'), false) }, '设为主节点')),
           h('button', { class: 'link danger', onclick: () => confirmBox('删除这个节点？', `面板会停止管理 ${n.name}。请先从各域名的 DNS 里去掉 ${n.ip}。机器上已有的配置会保留，不再更新。`, '删除节点', () => api('nodes/' + n.id, 'DELETE')) }, '删除')));
-    }) : h('section', { class: 'card empty' }, h('span', { class: 'tile big' }, icon('server')), h('b', {}, '还没有节点'), '添加后会得到一条接入命令，在机器上运行即可'), rulesCard()];
+    }) : h('section', { class: 'card empty' }, h('span', { class: 'tile big' }, icon('server')), h('b', {}, '还没有节点'), '添加后会得到一条接入命令，在机器上运行即可'), rulesCard(d.rule)];
+}
+// ---------- protection ----------
+function banBox() {
+  const f = form([field('IP 地址', h('input', { name: 'ip', required: true, placeholder: '1.2.3.4', autocomplete: 'off' })), field('多久', select('hours', '24', { 1: '1 小时', 24: '1 天', 168: '7 天', 720: '30 天' }), '这个 IP 会打不开所有节点上的网站')], '封禁', async v => { await api('guard/bans', 'POST', v); dl.close(); toast('已封禁，约半分钟内对所有节点生效'); render(true); },
+    h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '取消'));
+  const dl = dialog('封禁一个 IP', h('br'), f);
+}
+// ---------- rules ----------
+// Names, ranges and defaults come from the server (cdn_common.TUNE); nothing about a single number is written here.
+const GTABS = { '': '概览', limits: '防刷与封禁', waf: '攻击拦截', sites: '各域名', plan: '节点分配' };
+const guardTabs = arg => h('nav', { class: 'tabs', 'aria-label': '防护规则' }, Object.entries(GTABS).map(([k, name]) => h('a', { href: '#/guard' + (k && '/' + k), 'aria-current': k === arg ? 'page' : null }, name)));
+const ruleInput = (g, r, v) => r.unit === '开关' ? h('input', { type: 'checkbox', name: `${g}.${r.k}`, checked: !!v })
+  : h('input', { name: `${g}.${r.k}`, type: 'number', min: r.low, max: r.high, step: 1, required: true, value: v, inputMode: 'numeric' });
+function ruleCard(group, values) {
+  const list = group.rows.map(r => {
+    const input = ruleInput(group.id, r, values[r.k]), on = r.unit === '开关', word = on ? (r.default ? '开启' : '关闭') : r.default, tip = h('span', { class: 'def' });
+    const mark = () => { const same = on ? input.checked === !!r.default : Number(input.value) === r.default; tip.textContent = `默认 ${word}`; tip.classList.toggle('changed', !same); };
+    input.addEventListener('input', mark); mark(); input.mark = mark;
+    return h('label', { class: 'rule' + (on ? ' sw' : '') }, h('span', {}, h('b', {}, r.name), h('span', { class: 'h' }, r.hint && r.hint + '。', on ? '' : `可填 ${r.floor ? '0 或 ' + r.floor : r.low}–${r.high}。`)), tip, h('span', { class: 'val' }, input, !on && h('i', {}, r.unit)));
+  });
+  const reset = h('button', { class: 'link', type: 'button', onclick: () => fillRules(box.closest('form'), { [group.id]: Object.fromEntries(group.rows.map(r => [r.k, r.default])) }) }, '恢复默认');
+  const box = h('section', { class: 'card' }, h('div', { class: 'row top' }, h('div', {}, h('h2', {}, group.title), h('p', { class: 'small muted' }, group.hint)), reset), h('div', { class: 'rulelist' }, list));
+  return box;
+}
+function fillRules(f, values) {
+  for (const [g, rows] of Object.entries(values)) for (const [k, v] of Object.entries(rows)) { const i = f.elements[`${g}.${k}`]; if (!i) continue; i.type === 'checkbox' ? i.checked = !!v : i.value = v; i.mark(); }
+  f.dispatchEvent(new Event('input')); toast('已填好，点“保存”后生效');
+}
+const readRules = (v, groups) => Object.fromEntries(groups.map(g => [g.id, Object.fromEntries(g.rows.map(r => [r.k, Number(v[`${g.id}.${r.k}`])]))]));
+function ruleForm(r, ids, before = []) {
+  const groups = ids.map(id => r.groups.find(g => g.id === id));
+  const f = form([...before, groups.map(g => ruleCard(g, r.values[g.id]))], '保存', async v => { await api('rules', 'PUT', { values: readRules(v, groups) }); f.classList.remove('dirty'); toast('已保存，约半分钟内对所有节点生效'); render(true); });
+  f.classList.add('stackf'); f.addEventListener('input', () => f.classList.add('dirty'));
+  return f;
+}
+function presetCard(r, form) {
+  const now = h('span', { class: 'tag' }), pills = h('div', { class: 'presets', role: 'group', 'aria-label': '整套方案' }, r.presets.map(p => h('button', { type: 'button', 'data-p': p.id, onclick: () => fillRules(form(), p.values) }, h('b', {}, p.name), h('span', {}, p.hint))));
+  const box = card('整套方案', '选一套会填好下面的数字，看过后点“保存”才生效。也可以逐项改', pills, h('div', { class: 'row small' }, h('span', { class: 'muted' }, '下面填的数字'), now));
+  box.sync = () => {
+    const f = form(), same = r.presets.find(p => Object.entries(p.values).every(([g, rows]) => Object.entries(rows).every(([k, v]) => { const i = f.elements[`${g}.${k}`]; return !i || (i.type === 'checkbox' ? Number(i.checked) : Number(i.value)) === v; })));
+    for (const b of pills.children) b.setAttribute('aria-pressed', String(b.dataset.p === same?.id));
+    now.textContent = same ? `与“${same.name}”相同` : '自定义';
+  };
+  return box;
+}
+const oldNodes = d => { const old = d.nodes.filter(n => n.joined && n.old && !updating(n)); return old.length > 0 && h('div', { class: 'note' }, icon('warn'), h('span', {}, `${old.map(n => n.name).join('、')} 的节点程序不是最新版，更新后才会按这里的规则执行。`, h('a', { href: '#/nodes', class: 'strong' }, '去更新'))); };
+function guardLimits(r) {
+  let f; const top = presetCard(r, () => f);
+  f = ruleForm(r, ['auto', 'strict', 'flood', 'ban', 'fw', 'cap'], [top]);
+  f.addEventListener('input', top.sync); top.sync();
+  return [f, card('不会被限制的地址', '为了避免把自己关在外面，这一条不能关闭', h('p', { class: 'muted' }, '你登录面板用的 IP、所有节点、源站、Cloudflare 和“概览”里的白名单，不限速也不封禁。'))];
+}
+// chinese in an address is kept percent-encoded; shown readable again
+const readable = t => t.replace(/(%[89A-F][0-9A-F])+/gi, x => { try { return decodeURIComponent(x); } catch { return x; } });
+function guardWaf(r) {
+  const w = r.waf, scan = h('textarea', { name: 'scan', rows: 8, defaultValue: (w.scan || r.scanners).join('\n'), spellcheck: false });
+  const f = form([card('攻击类型', '关掉的类型在所有域名上都不再检查。每个域名是拦截、只记录还是关闭，在“各域名”里设置', r.classes.map(k => toggle('c.' + k.id, !w.off.includes(k.id), k.name, k.hint))),
+    card('自定义拦截规则', '网址或浏览器标识里包含这段文字就算命中，不分大小写，可用最多 3 个 * 表示任意内容。请不要写正常访客会用到的内容',
+      rowsEdit('own', w.own.map(x => ({ ...x, text: readable(x.text) })), 50, '添加规则', x => [pick('where', '检查哪里', x.where || 'url', { url: '网址', ua: '浏览器标识' }), cell('text', '包含的文字，如 /xmlrpc.php', { value: x.text || '', required: true, maxLength: 200 }), pick('deny', '处理方式', x.deny ? 1 : 0, { 1: '直接拦截', 0: '跟随域名设置' })]),
+      h('p', { class: 'small muted' }, '直接拦截：所有域名都拦，攻击拦截设为“关闭”的域名除外。反复命中的 IP 会按“扫描漏洞”自动封禁。')),
+    card('扫描工具名单', '', field('浏览器标识包含以下文字就算扫描工具', scan, '一行一个，不分大小写，至少 3 个字符。清空表示不检查'), h('div', {}, h('button', { class: 'link', type: 'button', onclick: () => { scan.value = r.scanners.join('\n'); f.dispatchEvent(new Event('input')); toast('已填好，点“保存”后生效'); } }, '恢复默认名单')))], '保存', async v => {
+    await api('rules', 'PUT', { waf: { off: r.classes.filter(k => !v['c.' + k.id]).map(k => k.id), own: v.own, scan: v.scan.split('\n').map(x => x.trim()).filter(Boolean) } }); f.classList.remove('dirty'); toast('已保存，约半分钟内对所有节点生效'); render(true); });
+  f.classList.add('stackf'); f.addEventListener('input', () => f.classList.add('dirty'));
+  return [f];
+}
+const GMODE = { auto: '自动（推荐）', strict: '一直严格', off: '关闭' }, WMODE = { block: '拦截', log: '只记录', off: '关闭' };
+function guardSites(d) {
+  if (!d.sites.length) return [h('section', { class: 'card empty' }, h('b', {}, '还没有域名'), h('a', { href: '#/sites', class: 'strong' }, '去添加'))];
+  const one = (x, k, options) => h('select', { name: x.domain + '|' + k, 'aria-label': `${x.domain} ${k === 'guard' ? '防刷' : '攻击拦截'}` }, Object.entries(options).map(([v, name]) => h('option', { value: v, defaultSelected: v === x.options[k] }, name)));
+  const f = form([h('section', { class: 'card flush' }, h('div', { class: 'scroll' }, h('table', { class: 'modes' }, h('thead', {}, h('tr', {}, ['域名', '防刷', '攻击拦截', '其他限制', ''].map(t => h('th', {}, t)))), h('tbody', {}, d.sites.map(x => { const o = x.options, more = [o.ip_deny.length && `黑名单 ${o.ip_deny.length}`, o.ip_allow.length && `白名单 ${o.ip_allow.length}`, o.limits.length && `限速 ${o.limits.length}`, o.ua_deny.length && `标识 ${o.ua_deny.length}`, o.hotlink && '防盗链'].filter(Boolean);
+    return h('tr', {}, h('td', { class: 'strong' }, x.domain), h('td', {}, one(x, 'guard', GMODE)), h('td', {}, one(x, 'waf', WMODE)), h('td', { class: 'muted' }, more.join('、') || '无'), h('td', { class: 'n' }, h('a', { class: 'strong', href: `#/site/${x.domain}/security` }, '详细设置'))); }))))),
+    card('怎么选', '', h('ol', { class: 'rules' }, [['防刷 · 自动', '平时用宽松的限制，被大量访问时自动变严格，平静后恢复。'], ['防刷 · 一直严格', '访客第一次打开网页要先通过浏览器验证，App 和接口调用可能受影响。'], ['攻击拦截 · 只记录', '不影响访客。先看几天访问日志，确认没有误判再改成拦截。']].map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b)))))], '保存', async v => {
+    const todo = d.sites.map(x => [x.domain, Object.fromEntries(['guard', 'waf'].filter(k => v[x.domain + '|' + k] !== x.options[k]).map(k => [k, v[x.domain + '|' + k]]))]).filter(([, o]) => Object.keys(o).length);
+    for (const [name, options] of todo) await api('sites/' + name, 'PUT', { options });
+    f.classList.remove('dirty'); toast(todo.length ? `已保存 ${todo.length} 个域名，约半分钟内生效` : '没有改动'); render(true); });
+  f.classList.add('stackf'); f.addEventListener('input', () => f.classList.add('dirty'));
+  return [f];
+}
+const guardPlan = (r, d) => [h('div', { class: 'split' }, ruleForm(r, ['plan']), rulesCard(d.rule))];
+const GUARD_RULES = (v, conf) => { const a = v.auto, b = v.ban, f = v.flood, on = (n, t) => n ? t : null, span = m => m < 60 ? `${m} 分钟` : m % 60 ? `${(m / 60).toFixed(1)} 小时` : `${m / 60} 小时`; return [
+  ['限制单个 IP', `同一个 IP 每秒最多 ${a.dyn} 次网页或接口请求、${a.all} 次全部请求，允许短时间超出 ${a.dyn_burst} 次和 ${a.all_burst} 次。`],
+  ['自动封禁', conf.ban ? [on(b.fast, `太快被拒绝 ${b.fast} 次封 ${span(b.fast_min)}`), on(b.scans, `扫描漏洞 ${b.scans} 次封 ${span(b.scans_min)}`), on(b.missing, `试探不存在的网址 ${b.missing} 次封 ${span(b.missing_min)}`), on(b.checks, `不通过浏览器验证 ${b.checks} 次封 ${span(b.checks_min)}`), on(b.down_gb, `几分钟内下载 ${b.down_gb} GB 以上封 ${span(b.down_min)}`)].filter(Boolean).join('；') + `。${b.grow > 1 ? `一天内再犯，时间乘以 ${b.grow}，` : ''}最长 ${b.max_h} 小时。一台发现，全部节点生效。` : '现在已关闭。'],
+  ['域名被刷时变严格', `某个域名每分钟超过 ${num(f.req)} 次请求，并且是平时的 ${f.times} 倍以上，会收紧限制${v.strict.check ? '，访客先通过约 1 秒的浏览器验证' : ''}。平静 ${f.calm} 分钟后恢复。其他域名不受影响。`],
+  ['流量有上限', '每台机器每天的网站流量有上限，到了就只返回一个很小的提示页，北京时间 0 点恢复。一次攻击最多用掉一天的量。'],
+  ['自己人不会被封', '你登录面板用的 IP、所有节点、源站和白名单不受限制。'],
+]; };
+async function pageGuard(d, arg = '') {
+  if (!(arg in GTABS)) arg = '';
+  const [g, r] = await Promise.all([arg ? null : api('guard'), arg === 'sites' ? null : api('rules')]);
+  const top = act => [head('防护与规则', '自动挡住刷流量和扫描。每一条规则都能在这里查看和修改', act), guardTabs(arg)];
+  if (arg) return [...top(), oldNodes(d), ...{ limits: guardLimits, waf: guardWaf, plan: guardPlan, sites: guardSites }[arg](arg === 'sites' ? d : r, d)];
+  const cap = r.values.cap, hot = flooded(d), live = d.nodes.filter(n => n.joined), left = b => { const m = Math.ceil((b.until - g.now) / 60); return m < 60 ? `${m} 分钟` : m < 2880 ? `${Math.round(m / 60)} 小时` : `${Math.round(m / 1440)} 天`; };
+  const pass = (n, on) => api(`nodes/${n.id}/pass`, 'POST', { on }).then(() => { toast('已保存，约半分钟内生效'); render(true); }, e => toast(e.message, true));
+  const f = form([toggle('on', g.conf.on, '开启防护', '关闭后不限制访问速度，不自动封禁，也没有流量上限'), toggle('ban', g.conf.ban, '自动封禁 IP', '关闭后只限制速度'),
+    field('每台机器每天最多用多少流量（GB）', h('input', { name: 'day_gb', type: 'number', min: 0, max: 1000000, value: g.conf.day_gb ?? '', placeholder: '自动' }), `留空为自动：每月流量的 ${cap.share}%，最少 ${cap.least} GB。填 0 表示不限`),
+    toggle('month', g.conf.month, `每月流量用到 ${cap.stop}% 就停止服务`, '避免超量扣费或被停机。需要这台机器有流量上限'),
+    field('白名单', area('allow', g.conf.allow, '你家里或公司的固定 IP'), '一行一个，支持单个 IP、网段和范围。对所有域名生效')], '保存设置', async v => {
+    await api('guard', 'PUT', { ...v, day_gb: v.day_gb === '' ? null : v.day_gb, allow: v.allow.split('\n') }); f.classList.remove('dirty'); toast('已保存，约半分钟内对所有节点生效'); render(true); });
+  f.addEventListener('input', () => f.classList.add('dirty'));
+  return [...top(h('button', { class: 'btn', onclick: banBox }, icon('lock'), '封禁 IP')),
+    ...notes([...(g.conf.on ? [] : ['防护已关闭，网站没有访问限制和流量上限。']), ...problems(d).filter(t => /已暂停服务|不能自动封禁/.test(t))]),
+    ...warnings(d).map(t => h('div', { class: 'note' }, icon('warn'), h('span', {}, t))),
+    h('div', { class: 'grid g3s gapb' }, stat('当前状态', 'shield', !g.conf.on ? '已关闭' : Object.keys(hot).length ? '正在防护' : '正常', Object.keys(hot).length ? `${Object.keys(hot).length} 个域名正在被刷` : '没有域名被刷', Object.keys(hot).length ? 'orange' : 'green'),
+      stat('正在封禁', 'lock', count('bans', g.active, num), '到时间自动解封', 'violet'), stat('近 24 小时封禁', 'pulse', count('bansday', g.day.n, num), `${num(g.day.ips)} 个不同的 IP`)),
+    h('div', { class: 'split' }, h('div', { class: 'stack' },
+      card('今天的网站流量', '北京时间 0 点重新计算', live.length ? live.map(n => { const x = n.stats.guard, used = x?.today || 0;
+        return h('div', {}, meter(n.name, used, n.cap, !x ? '节点程序需要更新' : `${bytes(used)} / ${!n.cap ? '不限' : bytes(n.cap)}`, 'day' + n.id), x && n.cap > 0 && h('div', { class: 'row small' }, n.passed ? tag('warn', 'warn', '今天不限流量') : x.stop ? tag('bad', 'x', '已暂停服务') : h('span', { class: 'muted' }, '到上限后暂停服务'),
+          h('button', { class: 'link', type: 'button', onclick: () => n.passed ? pass(n, false) : confirmBox('今天不限制这台机器的流量？', `${n.name} 今天会一直服务，明天恢复上限。请先确认流量是正常访客用的。`, '今天不限', () => pass(n, true), false) }, n.passed ? '恢复上限' : '今天不限'))); }) : h('p', { class: 'muted' }, '还没有节点')),
+      h('section', { class: 'card flush' }, h('div', { class: 'cap row' }, h('h2', {}, '封禁中的 IP'), g.bans.length > 1 && h('button', { class: 'link danger', onclick: () => confirmBox('解封全部 IP？', '正在攻击的 IP 如果没有停下，很快会再次被封。', '全部解封', () => api('guard/bans/all', 'DELETE')) }, '全部解封')),
+        g.bans.length ? h('div', { class: 'scroll' }, h('table', { class: 'bans' }, h('thead', {}, h('tr', {}, ['IP', '原因', '域名', '发现的节点', '剩余', ''].map(t => h('th', {}, t)))), h('tbody', {}, g.bans.map(b => h('tr', {}, h('td', { class: 'mono' }, b.ip), h('td', {}, b.why), h('td', {}, b.domain || '全部'), h('td', {}, b.node), h('td', {}, left(b)),
+          h('td', { class: 'n' }, h('button', { class: 'link', onclick: () => api('guard/bans/' + b.ip, 'DELETE').then(() => { toast('已解封，约半分钟内生效'); render(true); }, e => toast(e.message, true)) }, '解封'))))))) : h('p', { class: 'pad muted' }, '现在没有被封禁的 IP')),
+      h('section', { class: 'card' }, h('div', { class: 'row' }, h('h2', {}, '现在的规则'), h('a', { href: '#/guard/limits', class: 'strong small' }, '修改')), h('ol', { class: 'rules' }, GUARD_RULES(r.values, g.conf).map(([a, b]) => h('li', {}, h('b', {}, a), h('span', { class: 'muted' }, '：' + b)))),
+        h('p', { class: 'small muted gap' }, '挡不住的情况：对方用远超机器带宽的流量直接冲击 IP，网线会先被占满。这时请把域名换到 Cloudflare 代理（橙色云），规则仍按真实访客计算。'))),
+      h('div', { class: 'stack' }, card('设置', '', f)))];
+}
+// ---------- how to add a domain ----------
+// Two-part endings under which people register names; anything else counts as "name.ending".
+const ENDINGS = /\.(com|net|org|gov|edu|ac|co|or|ne|go|gob|idv)\.[a-z]{2}$|\.(eu|us)\.(org|kg)$/;
+function splitDomain(text) {
+  const d = text.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/[/:?#].*$/, '').replace(/\.$/, '');
+  if (!/^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/.test(d)) return null;
+  const p = d.split('.'), n = ENDINGS.test('.' + p.slice(-2).join('.')) ? 3 : 2;
+  return p.length < n ? null : { d, root: p.slice(-n).join('.'), name: p.slice(0, -n).join('.') || '@' };
+}
+const shotOf = (file, w, hh, alt, note) => h('figure', { class: 'shot' }, h('a', { href: `/guide-${file}.webp`, target: '_blank', rel: 'noopener' }, h('img', { src: `/guide-${file}.webp`, width: w, height: hh, alt, loading: 'lazy' })), h('figcaption', {}, note));
+// drawn, not a screenshot: the form at Cloudflare, with what belongs in each box
+const cfForm = (name, ip, title) => h('figure', { class: 'cf' }, h('div', { class: 'cfh' }, h('b', {}, title), h('span', { class: 'tag' }, '示意图')), h('div', { class: 'cfb' }, [['类型', 'A'], ['名称（必需）', name], ['IPv4 地址（必需）', ip]].map(([a, b]) => h('div', { class: 'cfi' }, h('span', {}, a), h('b', { class: 'mono' }, b))),
+  h('div', { class: 'cfi' }, h('span', {}, '代理状态'), h('b', { class: 'cloud' }, h('i', {}), '仅 DNS（灰色云）')), h('div', { class: 'cfi' }, h('span', {}, 'TTL'), h('b', {}, '自动'))));
+function dnsHelper(d) {
+  const out = h('div', { 'aria-live': 'polite' }), known = Object.fromEntries(d.sites.map(x => [x.domain, x]));
+  const input = h('input', { value: d.sites[0]?.domain || '', placeholder: 'www.example.com', 'aria-label': '域名', autocomplete: 'off', autocapitalize: 'none', spellcheck: false, oninput: () => paint() });
+  input.setAttribute('list', 'mine');  // read-only as a property
+  const copy = t => h('button', { class: 'link', type: 'button', onclick: () => navigator.clipboard.writeText(t).then(() => toast('已复制'), () => toast('复制失败，请手动选择', true)) }, '复制');
+  const paint = () => {
+    const s = splitDomain(input.value), x = s && known[s.d], ips = x?.plan?.want || [];
+    if (!input.value.trim()) return out.replaceChildren(h('p', { class: 'small muted' }, '填上域名，这里会告诉你每一栏填什么'));
+    if (!s) return out.replaceChildren(h('p', { class: 'small badt' }, '域名格式不对，例如 example.com 或 blog.example.com'));
+    const row = (a, b, c) => h('tr', {}, h('td', { class: 'muted' }, a), h('td', { class: 'mono wrap' }, b), h('td', { class: 'n' }, c));
+    out.replaceChildren(h('p', { class: 'small muted' }, `在 DNS 服务商打开 ${s.root}，添加${ips.length > 1 ? ` ${ips.length} 条` : '一条'}记录：`), h('div', { class: 'scroll' }, h('table', { class: 'rec' }, h('tbody', {}, row('类型', 'A'), row('名称', s.name, copy(s.name)),
+      ips.length ? ips.map((ip, i) => row(ips.length > 1 ? `IPv4 地址（第 ${i + 1} 条）` : 'IPv4 地址', ip, copy(ip))) : row('IPv4 地址', x ? '现在没有可用的节点' : '先在面板添加这个域名，再看该用哪台节点'), row('代理状态', '仅 DNS（灰色云）')))),
+      x ? h('p', { class: 'small' }, h('span', { class: 'muted' }, '现在：'), x.dns === 'ok' ? h('span', { class: 'goodt' }, 'DNS 已指向节点') : h('span', {}, x.dns_ips.length ? '解析到 ' + x.dns_ips.join('、') : '还没有记录'), '　', h('a', { href: '#/site/' + s.d, class: 'strong' }, '查看域名')) : h('button', { class: 'btn pri', type: 'button', onclick: () => addSite(d, s.d) }, icon('plus'), '在面板添加 ' + s.d));
+  };
+  paint();
+  return card('我的域名该怎么填', '主域名和子域名都可以', input, h('datalist', { id: 'mine' }, d.sites.map(x => h('option', { value: x.domain }))), out);
+}
+function pageHelp(d) {
+  const ips = d.nodes.filter(n => n.joined).map(n => n.ip), step = (n, title, ...kids) => h('section', { class: 'card step' }, h('div', { class: 'stepn' }, String(n)), h('div', { class: 'body' }, h('h2', {}, title), ...kids)), p = (...t) => h('p', {}, ...t);
+  const names = [['example.com', '@', '主域名，也叫根域名'], ['www.example.com', 'www', '常见的网站地址'], ['blog.example.com', 'blog', '子域名'], ['a.b.example.com', 'a.b', '多级子域名，点也要写上']];
+  return [head('使用教程', '怎样把一个主域名或子域名接入自建 CDN'),
+    h('div', { class: 'split' }, h('div', { class: 'stack' },
+      h('section', { class: 'card' }, h('h2', {}, '不需要添加 TXT 记录'), h('div', { class: 'body' }, p('商业 CDN 让你加 TXT，是为了确认域名是你的。这里的面板和节点都是你自己的，不用验证。'),
+        h('ul', { class: 'need' }, h('li', {}, icon('ok'), h('span', {}, h('b', {}, '要做：'), '在面板添加域名，再把一条 A 记录指向节点')), h('li', {}, icon('ok'), h('span', {}, h('b', {}, '自动完成：'), 'HTTPS 证书的申请、续期和同步')), h('li', { class: 'no' }, icon('x'), h('span', {}, h('b', {}, '不需要：'), 'TXT、CNAME，也不用在 Cloudflare 上传证书'))))),
+      step(1, '在面板添加域名', p('打开“我的域名”，点“添加域名”。主域名填 ', h('code', {}, 'example.com'), '，子域名填 ', h('code', {}, 'blog.example.com'), '。每个要加速的域名分别添加一次，', h('code', {}, 'example.com'), ' 和 ', h('code', {}, 'www.example.com'), ' 算两个。'),
+        shotOf('add', 1118, 1234, '添加域名的窗口，已填好域名、源站地址和端口', '源站地址填网站所在服务器的 IP，端口填网站程序的端口。不确定缓存规则时先用默认值')),
+      step(2, '看该指向哪台节点', p('添加后会进入域名页面。“应指向”后面的 IP 就是等一下要填的地址，按三网线路实测选出，不用自己挑。'), shotOf('target', 1447, 1147, '域名页面，显示节点分配和应指向的 IP', '点图片可以放大。截图是演示数据，你的 IP 以自己页面上显示的为准')),
+      step(3, '在 Cloudflare 添加 A 记录', p('登录 Cloudflare，选择主域名，打开“DNS → 记录 → 添加记录”。主域名和子域名只有“名称”这一栏不同：'),
+        h('div', { class: 'two' }, cfForm('@', '节点 IP', '主域名 example.com'), cfForm('blog', '节点 IP', '子域名 blog.example.com')),
+        h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['要加速的域名', '名称填', '说明'].map(t => h('th', {}, t)))), h('tbody', {}, names.map(([a, b, c]) => h('tr', {}, h('td', { class: 'mono' }, a), h('td', { class: 'mono strong' }, b), h('td', { class: 'muted' }, c)))))),
+        h('ul', { class: 'tips' }, h('li', {}, '已经有同名的 A、AAAA 或 CNAME 记录时，先把原来的内容记下来，再修改它，不要重复添加。同名的 AAAA 要删掉，否则部分访客会绕过节点。'), h('li', {}, '代理状态选“仅 DNS”，云朵是灰色。橙色云会先经过 Cloudflare，证书也不会自动申请。'), h('li', {}, '“应指向”有两个 IP 时，添加两条名称相同的 A 记录。'), h('li', {}, 'MX、TXT 等其他记录不要动，邮箱靠它们工作。'))),
+      step(4, '等证书，再打开网站', p('面板每 2 分钟检查一次 DNS。指向节点后会自动申请证书，一般几分钟内完成，这段时间网站可能打不开，请选访客少的时候切换。看到“DNS 已接入”和证书到期日期，就完成了。'), shotOf('done', 1447, 1058, '域名页面显示 DNS 已接入和证书到期时间', '然后用 https:// 打开网站，试一下登录、上传等常用功能')),
+      step(5, '想退回原来的样子', p('在 Cloudflare 把这条记录改回之前记下的内容，几分钟后就不再经过节点。确认网站正常后，再到面板停用或删除域名。顺序反过来会让网站打不开。')),
+      h('section', { class: 'card' }, h('h2', {}, '常见问题'), h('div', { class: 'faq' }, [
+        ['一直显示“DNS 未指向节点”', '检查名称有没有填错、代理状态是不是灰色云。改完最多要等 5 分钟，DNS 服务商的缓存过期后面板才能看到。'],
+        ['证书一直没有签发', '确认域名没有 AAAA 记录，并且所有 A 记录都指向节点。如果设置过 CAA 记录，需要允许 letsencrypt.org。'],
+        ['打开网站显示 502 或 504', '节点连不上源站。检查源站地址和端口，并在源站的防火墙放行右边的节点 IP。'],
+        ['源站看到的访客 IP 都是节点', '让源站信任右边的节点 IP，再读取 X-Forwarded-For 或 X-Real-IP。登录保护、限速和统计才会准确。'],
+        ['能不能一次添加所有子域名', '不能。泛域名（*.example.com）需要用 TXT 验证才能签发证书，面板没有做这个功能。请把要加速的子域名逐个添加。'],
+        ['以后增加了机器', '在“自建节点”添加后，回到域名页面看“应指向”有没有变化。源站防火墙和信任名单里也要加上新 IP。'],
+      ].map(([a, b]) => h('details', {}, h('summary', {}, a), h('p', {}, b)))))),
+    h('div', { class: 'stack side2' }, dnsHelper(d), card('源站要放行的节点 IP', '源站的防火墙和信任名单里填这些', ips.length ? h('div', { class: 'mono wrap' }, ips.map(ip => h('div', {}, ip))) : h('p', { class: 'muted' }, '还没有接入的节点'),
+      ips.length > 0 && h('div', {}, h('button', { class: 'btn', type: 'button', onclick: () => navigator.clipboard.writeText(ips.join('\n')).then(() => toast('已复制'), () => toast('复制失败，请手动选择', true)) }, '复制全部')))))];
 }
 async function pageEvents() {
   const list = await api('events');
@@ -622,14 +822,40 @@ function pageAccount() {
     if (v.new !== v.again) throw new Error('两次输入的新密码不一样');
     await api('password', 'POST', { old: v.old, new: v.new }); f.reset(); toast('密码已修改，其他设备需要重新登录');
   });
-  const card = h('section', { class: 'card' }, h('h2', {}, '修改登录密码'), h('br'), f);
-  card.style.maxWidth = '430px';
-  return [head('账户与安全', '登录 7 天内有效，连续输错 5 次会锁定 15 分钟'), card];
+  return [head('账户与安全', '登录 7 天内有效，连续输错 5 次会锁定 15 分钟'), h('div', { class: 'grid g2 top' }, updateCard(), h('section', { class: 'card' }, h('h2', {}, '修改登录密码'), h('br'), f))];
+}
+// The panel hands its own update to the server it runs on and restarts meanwhile; this card keeps asking until it is back.
+function updateCard() {
+  const box = h('section', { class: 'card' }, h('div', { class: 'row' }, h('h2', {}, '面板更新')), h('div', { class: 'sk line' }));
+  let timer, seen;
+  const again = s => { clearTimeout(timer); timer = setTimeout(() => box.isConnected && load(), s * 1000); };
+  const load = async force => {
+    let u;
+    try { u = await api('update' + (force ? '?again=1' : '')); } catch (e) { if (seen) again(4); else paint(h('span', {}), e.message); return; }
+    const working = ['wait', 'applying'].includes(u.state);
+    if (seen && !working && u.state === 'done') { toast(u.message || '已更新'); setTimeout(() => location.reload(), 1200); return; }
+    const now = `现在是 v${u.version}${u.commit ? `（${u.commit.slice(0, 7)}）` : ''}`, bad = u.latest.error;
+    if (working) {
+      seen = true; again(4);
+      return paint(tag('warn', 'wait', '更新中'), `${u.message}。面板会重启，通常一两分钟，完成后这里自动刷新。网站访问不受影响。`, h('div', { class: 'sk line' }));
+    }
+    seen = false;
+    const state = u.available ? tag('warn', 'bolt', '有新版本') : bad ? tag('warn', 'warn', '查不到新版本') : u.older ? tag('', 'ok', '比 GitHub 新') : tag('good', 'ok', '已是最新');
+    const text = [u.state === 'failed' && h('span', { class: 'badt' }, `上次更新没有成功：${u.message}`),
+      bad ? `${now}。${bad}。` : u.available ? `${now}，GitHub 上有 v${u.latest.version}（${u.latest.commit.slice(0, 7)}）。` : u.older ? `${now}，GitHub 上还是 v${u.latest.version}。先把新程序上传到 GitHub，其他面板才能更新到这一版。` : `${now}，已是最新。`,
+      !u.ready && '还不能在这里更新：请用 SSH 登录面板服务器，运行一次 cdn-panel update。'].filter(Boolean).map(t => h('p', { class: 'small muted' }, t));
+    const check = h('button', { class: 'btn', type: 'button', onclick: () => { check.disabled = true; check.classList.add('busy'); load(true); } }, '检查新版本');
+    if (!u.ready || bad || u.older) return paint(state, text, h('div', { class: 'actions' }, check));
+    paint(state, text, form([field('登录密码', h('input', { name: 'password', type: 'password', required: true, autocomplete: 'current-password' })), toggle('nodes', true, '接着更新全部节点', '面板更新好以后，逐台更新落后的在线节点')], u.available ? '更新面板' : '重新检查并更新', async v => { await api('update', 'POST', v); seen = true; load(); }, check));
+  };
+  const paint = (state, text, ...more) => box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '面板更新'), state), h('div', { class: 'body' }, typeof text === 'string' ? h('p', { class: 'small muted' }, text) : text, ...more));
+  load();
+  return box;
 }
 
 // ---------- shell ----------
 const state = { find: {}, at: 0, view: '', sr: '24h', log: { minutes: '60' }, range: '24h', metric: 'bytes', table: false, data: null, key: '' };
-const NAV = [['home', 'grid', '总览'], ['sites', 'globe', '我的域名'], ['nodes', 'server', '自建节点'], ['events', 'list', '操作记录'], ['account', 'lock', '账户与安全']];
+const NAV = [['home', 'grid', '总览'], ['sites', 'globe', '我的域名'], ['nodes', 'server', '自建节点'], ['guard', 'shield', '防护规则'], ['help', 'book', '使用教程'], ['events', 'list', '操作记录'], ['account', 'lock', '账户安全']];
 let seq = 0;
 function route() { const [, page = 'home', arg, tab = ''] = location.hash.split('/'); return { page: page || 'home', arg: arg && decodeURIComponent(arg), tab }; }
 function shell(page) {
@@ -663,9 +889,12 @@ async function render(refetch, silent) {
         const data = await api(`overview?range=${state.range}` + (page === 'site' ? '&domain=' + encodeURIComponent(arg) : ''));
         if (me !== seq) return;
         state.data = data; state.key = key; state.at = Date.now();
-      } else if (Date.now() - state.at > 20000) setTimeout(() => state.view === view && !document.querySelector('dialog') && render(true, true), 1200);
+      }
+      clearTimeout(state.soon);
+      if (page === 'nodes' && state.data.nodes.some(updating)) state.soon = setTimeout(() => state.view === view && !document.querySelector('dialog') && render(true, true), 4000);
+      else if (Date.now() - state.at > 20000) setTimeout(() => state.view === view && !document.querySelector('dialog,.main form.dirty') && render(true, true), 1200);
       const d = state.data;
-      out = page === 'site' ? await pageSite(d, d.sites.find(x => x.domain === arg), tab) : page === 'sites' ? pageSites(d) : page === 'nodes' ? pageNodes(d) : pageHome(d);
+      out = page === 'site' ? await pageSite(d, d.sites.find(x => x.domain === arg), tab) : page === 'sites' ? pageSites(d) : page === 'nodes' ? pageNodes(d) : page === 'guard' ? await pageGuard(d, arg) : page === 'help' ? pageHelp(d) : pageHome(d);
     }
     if (me !== seq) return;
     const m = shell(page); m.replaceChildren(...out.flat(Infinity).filter(Boolean));
@@ -699,8 +928,8 @@ function login() {
 addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
 setInterval(tick, 1000);
 setInterval(() => {
-  const { page, tab } = route();
+  const { page, arg, tab } = route();
   // settings, reports and logs are never replaced while someone is reading or typing
-  if (!document.hidden && !tab && !document.querySelector('dialog,.login,.main input:focus') && ['home', 'sites', 'site', 'nodes'].includes(page)) render(true, true);
+  if (!document.hidden && !tab && !(page === 'guard' && arg) && !document.querySelector('dialog,.login,.main input:focus,.main textarea:focus,.main form.dirty') && ['home', 'sites', 'site', 'nodes', 'guard'].includes(page)) render(true, true);
 }, 20000);
 render(true);

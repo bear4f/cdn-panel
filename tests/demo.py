@@ -54,5 +54,30 @@ for i in range(6000):
     rows.append([t, dom, ip, *row, "HTTP/2.0"])
 for i in range(0, 6000, 2000): p._requests(1, rows[i:i + 2000], {dom})
 p.add_job(dom, dict(kind="url", paths=["/style.css", "/logo.png"]), "管理员"); p._job_results(dict(id=1), {"1": dict(n=3)}); p.add_job(dom, dict(kind="warm", paths=["/a.css"]), "管理员"); p.purge(dom, "管理员")
-P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"]}.get(d, ["192.0.2.1"])
+st = json.loads(s.one("SELECT stats FROM nodes WHERE id=1")["stats"]); st.update(build=P.node_build(), guard=dict(today=34 * g, stop="", fault="", attack={"shop.example.com": dict(since=now - 300, last=now, why="每分钟 9120 次请求")}))
+s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st))
+for i, (why, d1) in enumerate((("请求太快", 600), ("扫描漏洞", 3600), ("大量试探不存在的网址", 21600), ("请求太快", 86400))): s.run("INSERT INTO bans(ip,ts,until,why,domain,node) VALUES(?,?,?,?,?,1)", f"203.0.113.{40 + i}", now - 60 * i, now + d1, why, dom)
+p.ban(dict(ip="203.0.113.99", hours=168), "管理员")
+# updates: node 1 is current, 4 and 5 can be updated here (5 fails the first time), 3 is too old; the panel "updates" in a few seconds
+for i, name, extra in ((4, "首尔 1", dict(build="old", version="1.1.9")), (5, "法兰克福 1", dict(build="old", version="1.1.9"))):
+    p.add_node(dict(name=name, ip=f"192.0.2.{i}", region=""), "管理员")
+    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", str(i), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
+st["version"] = C.VERSION; s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st)); s.run("UPDATE nodes SET applied=?", s.get("version"))
+P.UPDATES = d; Path(d, "ready").touch()
+P.Updater.fetch = lambda self, url, accept="": "1.4.0" if url.endswith("VERSION") else "a" * 40
+def pretend():
+    tried = set()
+    while True:
+        time.sleep(4)
+        for n in s.all("SELECT * FROM nodes WHERE upd IS NOT NULL"):
+            job, told = json.loads(n["upd"]), None
+            if job["state"] == "go": told = dict(id=job["id"], state="done" if n["id"] == 4 or 5 in tried else "failed", message="新版没有正常启动。已恢复旧版")
+            if told and n["id"] == 5: tried.add(5)
+            if told and told["state"] == "done": s.run("UPDATE nodes SET stats=? WHERE id=?", json.dumps({**json.loads(n["stats"]), "build": P.node_build(), "version": C.VERSION}), n["id"])
+            with P.LOCK: p._update(n, dict(update=told, stats={}))
+        if os.path.exists(p.updater.request):
+            os.remove(p.updater.request)
+            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.4.0"))); time.sleep(wait)
+threading.Thread(target=pretend, daemon=True).start()
+P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"], "blog.example.com": []}.get(d, ["192.0.2.1"])
 P.serve()

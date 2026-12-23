@@ -11,6 +11,7 @@ def tool(name, body):
     f = BIN / name; f.write_text("#!/bin/bash\n" + body); f.chmod(0o755)
 tool("nginx", f'[ -e {TMP}/reject ] && {{ echo "emerg: bad config"; exit 1; }}; exit 0\n')
 tool("systemctl", f'[ "$1" = is-active ] && echo active; [ "$1" = reload ] && echo r >> {TMP}/reloads; exit 0\n')
+tool("nft", f'[ -e {TMP}/no-nft ] && {{ echo "syntax error" >&2; exit 1; }}; [ "$1" = -f ] && cat > {TMP}/rules; exit 0\n')
 os.environ["PATH"] = f"{BIN}:{os.environ['PATH']}"
 
 def make_cert(d, domain):
@@ -24,6 +25,8 @@ def use(root):
     A.ROOT, A.CONFIG, A.CERTS, A.STATE = r, r + "/etc/cdn-node/config.json", r + "/etc/cdn-node/certs", r + "/var/lib/cdn-node/state.json"
     A.SITES, A.HTTP_CONF = r + "/etc/nginx/sites-enabled", r + "/etc/nginx/conf.d/cdn-http.conf"
     A.LOG, A.LIVE = r + "/var/log/nginx/cdn-stats.log", r + "/etc/letsencrypt/live"
+    A.NGINX_CONF, A.CATCH_ALL = r + "/etc/nginx/nginx.conf", A.SITES + "/cdn-0-catch-all.conf"
+    A.NODE, A.UPDATE = r + "/opt/cdn-node", r + "/var/lib/cdn-node/update"
     os.makedirs(A.SITES, exist_ok=True); os.makedirs(r + "/var/log/nginx", exist_ok=True)
 
 SITE = {"domain": "a.example.com", "origin_host": "198.51.100.5", "origin_port": 8080, "cache_profile": "wordpress"}
@@ -31,7 +34,7 @@ SITE = {"domain": "a.example.com", "origin_host": "198.51.100.5", "origin_port":
 class Test(unittest.TestCase):
     def setUp(self):
         for f in TMP.glob("p.db*"): f.unlink()
-        for f in ("reject", "reloads"): (TMP / f).unlink(missing_ok=True)
+        for f in ("reject", "reloads", "no-nft", "rules"): (TMP / f).unlink(missing_ok=True)
         self.store = P.Store(str(TMP / "p.db"))
         self.panel = P.Handler.panel = P.Panel(self.store)
         self.panel.dns.lookup = lambda d: ["192.0.2.1"]
@@ -89,13 +92,239 @@ class Test(unittest.TestCase):
         self.assertEqual(C.clean_options({"ip_deny": "1.2.3.4\n1.2.3.9/24，5.5.5.1-5.5.5.3\n1.2.3.4"})["ip_deny"], ["1.2.3.4", "1.2.3.0/24", "5.5.5.1-5.5.5.3"])
         self.assertEqual(C.nets("5.5.5.1-5.5.5.3"), ["5.5.5.1/32", "5.5.5.2/31"])
         # defaults keep the visible behaviour of a site exactly as before
-        conf = C.render_site(SITE, True)
+        conf = C.render_site({**SITE, "options": {"guard": "off"}}, True)
         for word in ("add_header Strict", "limit_req", "proxy_hide_header", "expires", "ip_hash", "backup"): self.assertNotIn(word, conf)
         self.assertIn('"~^waf" 0;', conf)
         # cleaning twice gives the same result, so panel and node agree
         o = C.clean_options({"rules": [{"path": "/旧/*", "action": "redirect302", "value": "/new/$1"}, {"path": "/p", "action": "cache", "value": 3}], "limits": [{"n": "5"}], "origins": [{"host": "x.com", "port": "81", "backup": "1"}]})
         self.assertEqual(o, C.clean_options(json.loads(json.dumps(o))))
         self.assertIn("X-Cache DEV", C.render_site({**SITE, "options": {"dev_until": 100}}, True, now=99)); self.assertNotIn("DEV", C.render_site({**SITE, "options": {"dev_until": 100}}, True, now=101))
+
+    def line(self, ip="203.0.113.9", status=200, size=1000, act="", up="200", domain="a.example.com", ts=None, url="/"):
+        return json.dumps({"t": f"{ts or time.time():.3f}", "h": domain, "s": str(status), "b": size, "c": "", "i": ip, "m": "GET", "u": url, "r": "", "a": "x", "d": 0.1, "o": up, "p": "HTTP/2.0", "x": act}) + "\n"
+
+    def test_guard_config(self):
+        """Normal visitors get wide limits; only an attack, or the setting, adds the browser check."""
+        calm, hot = C.render_site(SITE, True, secret="k"), C.render_site(SITE, True, attack=True, secret="k")
+        self.assertIn("rate=20r/s", calm); self.assertNotIn("@cdn_check", calm)
+        self.assertIn("rate=5r/s", hot); self.assertIn("return 418", hot); self.assertIn("location @cdn_check", hot)
+        self.assertEqual(hot, C.render_site({**SITE, "options": {"guard": "strict"}}, True, secret="k"))
+        off = C.render_site({**SITE, "options": {"guard": "off"}}, True, attack=True, secret="k")
+        self.assertNotIn("limit_", off); self.assertNotIn("@cdn_check", off)
+        with self.assertRaises(ValueError): C.clean_options({"guard": "x"})
+        token = re.search(r"\|(\w{32})\\\|", hot)[1]
+        self.assertNotIn(f"cdn_ck={token}", hot)  # not readable without running the script
+        self.assertNotEqual(hot, C.render_site(SITE, True, attack=True, secret="other"))
+        self.assertNotEqual(hot, C.render_site(SITE, True, attack=True, secret="k", now=time.time() + 86400))
+        stop = C.render_site(SITE, True, stop=A.STOP_TEXT)
+        self.assertIn("return 503", stop); self.assertNotIn("proxy_pass", stop); self.assertIn('"x":"stop"', stop)
+        self.assertEqual(A.STOP_TEXT.count('"') + A.STOP_TEXT.count("$"), 0)
+        self.assertIn(" 192.0.2.0/30 1;", C.http_conf(["192.0.2.0-192.0.2.3"]))
+
+    def test_guard_bans(self):
+        g = A.Guard({}); now = time.time(); g.s["conf"] = {"free": ["198.51.100.0/24"]}
+        def feed(ip, n, **k):
+            for _ in range(n): g.seen(k.get("ts", now), "a.example.com", ip, k.get("status", 200), k.get("size", 500), k.get("act", ""), k.get("up", False))
+        feed("203.0.113.1", 199, status=429); feed("203.0.113.2", 200, status=429); feed("203.0.113.3", 20, status=403, act="waf-file"); feed("203.0.113.4", 300, status=404, up=True)
+        feed("203.0.113.5", 11, size=1 << 30); feed("203.0.113.6", 900, up=True)
+        feed("198.51.100.7", 900, status=429); feed("10.0.0.4", 900, status=429); feed("104.16.0.9", 900, status=429)  # own list, private, Cloudflare
+        feed("203.0.113.8", 200, status=429, ts=now - 1000)  # long ago
+        g.judge(now)
+        self.assertEqual(sorted(g.s["bans"]), [f"203.0.113.{i}" for i in (2, 3, 4, 5)])
+        self.assertEqual(g.s["bans"]["203.0.113.2"]["until"], int(now + 600))
+        g.firewall(); rules = (TMP / "rules").read_text()
+        self.assertIn("203.0.113.2 timeout ", rules); self.assertEqual(rules.count("{"), rules.count("}")); self.assertEqual(g.fault, "")
+        g.judge(now + 601); self.assertNotIn("203.0.113.2", g.s["bans"])
+        g.s["conf"]["again"] = {"203.0.113.2": 2}; g.s["bans"] = {}; feed("203.0.113.2", 200, status=429); g.judge(now)
+        self.assertEqual(g.s["bans"]["203.0.113.2"]["until"], int(now + 21600))  # third time: much longer
+        (TMP / "no-nft").touch(); g.shown = None; g.firewall(); self.assertIn("防火墙没有接受规则", g.fault); (TMP / "no-nft").unlink()
+        g.s["conf"]["ban"] = False; feed("203.0.113.77", 900, status=429); g.judge(now); self.assertNotIn("203.0.113.77", g.s["bans"])
+
+    def test_guard_flood_and_cap(self):
+        g = A.Guard({}); base = int(time.time() // 60) * 60
+        real, clock = time.time, [base]
+        A.time.time = lambda: clock[0]
+        try:
+            def minute(k, n, status=200):
+                clock[0] = base + 60 * k + 30
+                for i in range(n): g.seen(clock[0], "a.example.com", f"203.0.113.{i % 200}", status, 500, "", True)
+                g.judge()
+            for k in range(5): minute(k, 400)
+            self.assertFalse(g.s["attack"])
+            minute(5, 3100); self.assertIn("a.example.com", g.s["attack"])  # many addresses, none of them fast enough to be blocked
+            self.assertFalse(g.s["bans"])
+            for k in range(6, 12): minute(k, 100)
+            self.assertIn("a.example.com", g.s["attack"])
+            for k in range(12, 18): minute(k, 100)
+            self.assertFalse(g.s["attack"])
+            g.s["usual"]["a.example.com"] = 1000  # a busy site is not judged by a quiet site's figures
+            minute(18, 5000); self.assertFalse(g.s["attack"])
+            day = A.bj_day(clock[0]); g.s["conf"] = {"day": 10 << 20}; g.s["days"][day] = 9 << 20
+            self.assertEqual(g.stop(), ""); g.seen(clock[0], "a.example.com", "203.0.113.1", 200, 2 << 20, "", True); self.assertEqual(g.stop(), "day")
+            self.assertEqual(g.stop(clock[0] + 86400), "")
+            g.s["conf"]["pass"] = day; self.assertEqual(g.stop(), "")
+            g.s["conf"]["month"] = True; self.assertEqual(g.stop(), "month")
+        finally:
+            A.time.time = real
+
+    def test_guard_end_to_end(self):
+        root, one = self.node("one", "192.0.2.10"); one.sync()
+        self.panel.save_site(SITE, "t"); make_cert(root / "etc/cdn-node/certs/a.example.com", "a.example.com"); one.sync()
+        conf = root / "etc/nginx/sites-enabled/cdn-a.example.com.conf"
+        self.assertIn("rate=20r/s", conf.read_text())
+        self.assertIn("198.51.100.5 1;", (root / "etc/nginx/conf.d/cdn-http.conf").read_text())  # the origin is never an attacker
+        log = root / "var/log/nginx/cdn-stats.log"
+        with log.open("a") as f: f.write(self.line(status=429, up="") * 250 + self.line(ip="198.51.100.5", status=429, up="") * 250)
+        one.sync(); one.sync()
+        bans = self.store.all("SELECT * FROM bans"); self.assertEqual([b["ip"] for b in bans], ["203.0.113.9"])
+        root2, two = self.node("two", "192.0.2.11"); two.sync()
+        self.assertEqual(list(two.guard.s["bans"]), ["203.0.113.9"]); self.assertIn("203.0.113.9 timeout", (TMP / "rules").read_text())
+        cookie = self.login()
+        view = self.req("GET", "/api/guard", cookie=cookie)[1]; self.assertEqual((view["active"], view["bans"][0]["node"], view["bans"][0]["why"]), (1, "one", "请求太快"))
+        self.assertEqual(self.req("DELETE", "/api/guard/bans/203.0.113.9", {}, cookie)[0], 200)
+        two.sync(); self.assertEqual(two.guard.s["bans"], {})
+        for ip, want in (("203.0.113.50", 200), ("192.0.2.10", 400), ("198.51.100.5", 400), ("1.2.3.0/24", 400), ("x;", 400), ("::1", 400), ("104.16.0.9", 400), ("127.0.0.1", 400)):
+            self.assertEqual(self.req("POST", "/api/guard/bans", {"ip": ip, "hours": "24"}, cookie)[0], want, ip)
+        two.sync(); self.assertEqual(list(two.guard.s["bans"]), ["203.0.113.50"])
+        self.assertEqual(self.req("PUT", "/api/guard", {"day_gb": 1, "allow": ["203.0.113.50", ""]}, cookie)[0], 200)
+        two.sync(); self.assertEqual(two.guard.s["bans"], {})
+        for bad in ({"day_gb": -1}, {"on": "x"}, {"allow": ["0.0.0.0/0"]}, {"allow": "1.2.3.4"}): self.assertEqual(self.req("PUT", "/api/guard", bad, cookie)[0], 400)
+        # the day's budget is gone: a tiny notice instead of the website, until the owner lets it go on
+        use(root); one.sync()
+        with log.open("a") as f: f.write(self.line(size=2 << 30))
+        one.watch(); self.assertIn("return 503", conf.read_text())  # within seconds, without asking the panel
+        one.sync(); self.assertTrue(any("已暂停服务" in e["text"] for e in self.store.all("SELECT text FROM events")))
+        nid = self.store.one("SELECT id FROM nodes WHERE name='one'")["id"]
+        self.assertEqual(self.req("POST", f"/api/nodes/{nid}/pass", {"on": True}, cookie)[0], 200)
+        one.sync(); self.assertIn("proxy_pass", conf.read_text())
+        node = next(n for n in self.panel.nodes_view() if n["name"] == "one"); self.assertEqual((node["old"], node["passed"], node["cap"]), (False, True, 1 << 30))
+        self.req("PUT", "/api/guard", {"on": False}, cookie); one.sync(); self.assertNotIn("limit_req", conf.read_text())
+        self.assertEqual(self.req("GET", "/api/guard")[0], 401)
+
+    def test_tune(self):
+        """Every number of the rules has a range; nodes fall back to the default instead of failing."""
+        base = C.tune()
+        self.assertEqual((base["auto"]["dyn"], base["ban"]["fast"], base["plan"]["active"]), (20, 200, 2))
+        for g, (_, _, rows) in C.TUNE.items():
+            for k, (default, low, high, *_rest) in rows.items():
+                self.assertTrue(low <= default <= high, (g, k)); self.assertEqual(base[g][k], default)
+                for bad in (low - 1, high + 1, "x", None, True, 1.5, "1; drop"):
+                    with self.assertRaises(ValueError, msg=(g, k, bad)): C.tune({g: {k: bad}})
+                    self.assertEqual(C.tune({g: {k: bad}}, strict=False)[g][k], default)
+        for _, _, sets in C.PRESETS.values():
+            C.tune(sets); self.assertTrue(all(set(v) <= set(C.TUNE[g][2]) for g, v in sets.items()))
+        for bad in ({"strict": {"dyn": 21}}, {"plan": {"join": 50}}, {"plan": {"window": 24, "mature": 48}}, {"ban": {"fast": 5}}):
+            with self.assertRaises(ValueError): C.tune(bad)
+        self.assertEqual(C.tune({"ban": {"fast": 0}})["ban"]["fast"], 0)
+        self.assertEqual(C.tune({"later": {"x": 1}, "auto": 5}), base)  # a newer panel may send more than this version knows
+        conf = C.render_site(SITE, True, secret="k", attack=True, tuned=C.tune({"strict": {"dyn": 7, "check": 0}}))
+        self.assertIn("rate=7r/s", conf); self.assertNotIn("@cdn_check", conf)
+
+    def test_waf_settings(self):
+        rules = C.clean_waf({"off": ["xss"], "scan": ["sqlmap", "My-Tool"], "own": [{"where": "url", "text": "/xmlrpc.php", "deny": True}, {"where": "url", "text": "/a.b*c"}, {"where": "ua", "text": "BadBot"}, {"where": "url", "text": "/文章"}]})
+        conf = C.render_site(SITE, True, waf=rules)
+        for part in ('"~*/xmlrpc\\.php" mine;', '"~*/a\\.b.*c" own;', '"~*BadBot" own;', '"~*/%E6%96%87%E7%AB%A0" own;', '" scan;', '"waf-mine" 1;', '(sqlmap|my\\-tool)'): self.assertIn(part, conf)
+        self.assertNotIn("iframe", conf); self.assertNotIn("nikto", conf); self.assertIn("information_schema", conf)
+        self.assertLess(conf.index(" mine;"), conf.index(" own;"))
+        self.assertNotIn('"waf-mine" 1', C.render_site({**SITE, "options": {"waf": "block"}}, True, waf=rules))  # everything is refused there anyway
+        self.assertNotIn("xmlrpc", C.render_site({**SITE, "options": {"waf": "off"}}, True, waf=rules))
+        self.assertNotIn("~*()", C.render_site(SITE, True, waf=C.clean_waf({"scan": []})))
+        self.assertIsNone(C.clean_waf({"scan": list(C.SCANNERS)})["scan"])
+        for bad in ({"off": ["x"]}, {"off": "xss"}, {"scan": ["ab"]}, {"scan": 5}, {"own": [{"where": "url", "text": "ab"}]}, {"own": [{"where": "url", "text": "****abc"}]}, {"own": [{"where": "x", "text": "abc"}]},
+                    {"own": [{"where": "ua", "text": 'a"; return 200; "'}]}, {"own": [{"where": "ua", "text": "abc$uri"}]}, {"own": [{"where": "ua", "text": "abc\\"}]}, {"own": [{"where": "ua", "text": "abc\nd"}]}, {"own": [{"where": "url", "text": "/abc"}] * 51}):
+            with self.assertRaises(ValueError, msg=bad): C.clean_waf(bad)
+            self.assertEqual(C.clean_waf(bad, strict=False), C.clean_waf())
+
+    def test_rules_page(self):
+        """Changed on the page -> kept -> in force on the node -> back to the defaults."""
+        root, one = self.node("one", "192.0.2.10"); self.panel.save_site(SITE, "t"); make_cert(root / "etc/cdn-node/certs/a.example.com", "a.example.com"); one.sync()
+        conf, cookie = root / "etc/nginx/sites-enabled/cdn-a.example.com.conf", self.login()
+        put = lambda body: self.req("PUT", "/api/rules", body, cookie)
+        self.assertEqual((self.req("GET", "/api/rules")[0], self.req("PUT", "/api/rules", {})[0]), (401, 401))
+        view = self.req("GET", "/api/rules", cookie=cookie)[1]
+        self.assertEqual([g["id"] for g in view["groups"]], list(C.TUNE)); self.assertEqual(view["values"], C.tune())
+        self.assertEqual(next(p for p in view["presets"] if p["id"] == "normal")["values"], {g: C.tune()[g] for g in ("auto", "strict", "ban", "flood", "fw")})
+        self.assertEqual(put({"values": {"auto": {"dyn": "33"}, "ban": {"fast": 40, "fast_min": 5}, "fw": {"rate": 77}, "plan": {"active": 1}}, "waf": {"own": [{"where": "url", "text": "/secret-door", "deny": "1"}]}})[0], 200)
+        self.assertEqual(json.loads(self.store.get("tune")), {"auto": {"dyn": 33}, "ban": {"fast": 40, "fast_min": 5}, "fw": {"rate": 77}, "plan": {"active": 1}})
+        self.assertIn("网页和接口 20 → 33", self.store.all("SELECT text FROM events ORDER BY id")[-1]["text"])
+        one.sync(); text = conf.read_text()
+        self.assertIn("rate=33r/s", text); self.assertIn("/secret\\-door", text); self.assertIn("over 77/second", (TMP / "rules").read_text())
+        with (root / "var/log/nginx/cdn-stats.log").open("a") as f: f.write(self.line(status=429, up="") * 45)
+        one.sync(); one.sync(); ban = self.store.one("SELECT * FROM bans"); self.assertAlmostEqual(ban["until"] - ban["ts"], 300, delta=5)
+        # a saved group leaves the others alone; nothing is kept from a refused one
+        self.assertEqual(put({"values": {"fw": {"burst": 500}}})[0], 200); self.assertEqual(self.panel.rules()[0]["auto"]["dyn"], 33)
+        before = (self.store.get("tune"), self.store.get("waf"))
+        for bad in ({"values": {"auto": {"dyn": 0}}}, {"values": {"auto": {"nope": 1}}}, {"values": {"nope": {}}}, {"values": 5}, {"values": {"auto": 5}}, {"values": {"strict": {"dyn": 900}}}, {"waf": 5}, {"values": {"fw": {"rate": 60}}, "waf": {"off": ["x"]}}):
+            s, d, _ = put(bad); self.assertEqual(s, 400, bad); self.assertTrue(d["error"])
+        self.assertEqual(json.loads(before[0]), json.loads(self.store.get("tune"))); self.assertEqual(before[1], self.store.get("waf"))
+        self.assertEqual(put({"values": C.tune(), "waf": {"off": [], "own": [], "scan": None}})[0], 200)
+        self.assertEqual((self.store.get("tune"), self.panel.rules()), ("{}", (C.tune(), C.clean_waf())))
+        one.sync(); self.assertIn("rate=20r/s", conf.read_text()); self.assertNotIn("secret", conf.read_text())
+        # the allowance of the day follows the page too
+        self.store.run("UPDATE nodes SET limit_gb=1000"); put({"values": {"cap": {"share": 20, "stop": 60}}})
+        n = self.store.one("SELECT * FROM nodes"); self.store.run("INSERT INTO net VALUES(?,?,?,?)", P.now(), n["id"], 0, 610 << 30)
+        got = self.panel.guard_for(n); self.assertEqual((got["day"], got["month"]), (200 << 30, True))
+
+    def test_guide_pictures(self):
+        """Every picture the tutorial names is there and served; nothing else in web/ is reachable by guessing."""
+        import re
+        names = set(re.findall(r"shotOf\('([a-z-]+)'", (ROOT / "web/app.js").read_text())); self.assertEqual(len(names), 3)
+        for n in names:
+            s, data, head = self.req("GET", f"/guide-{n}.webp"); self.assertEqual((s, head.get_content_type(), data[8:12]), (200, "image/webp", b"WEBP"))
+        self.assertEqual({f"/guide-{n}.webp" for n in names}, {k for k in P.STATIC if k.startswith("/guide-")})
+        self.assertEqual(self.req("GET", "/guide-../app.js.webp")[0], 404)
+
+    def test_rules_off_and_flood(self):
+        g = A.Guard({}); now = time.time(); g.s["conf"] = {"tune": {"ban": {"fast": 0, "missing": 50, "grow": 1, "max_h": 2, "missing_min": 600}, "flood": {"req": 300, "times": 2, "calm": 1}}}
+        for _ in range(900): g.seen(now, "a.example.com", "203.0.113.1", 429, 500, "", False)
+        for _ in range(50): g.seen(now, "b.example.com", "203.0.113.2", 404, 500, "", True)
+        g.judge(now); self.assertEqual(list(g.s["bans"]), ["203.0.113.2"]); self.assertEqual(g.s["bans"]["203.0.113.2"]["until"], int(now + 7200))
+        self.assertEqual(list(g.s["attack"]), ["a.example.com"])
+        g.minutes.clear(); g.judge(now + 61); self.assertFalse(g.s["attack"])
+
+    def test_plan_any_rule(self):
+        """Whatever is set on the page, following the advice settles at once and the number of machines is kept."""
+        rnd = random.Random(3); rows = C.TUNE["plan"][2]; tried = 0
+        while tried < 400:
+            try: rule = C.tune({"plan": {k: rnd.randint(v[1], v[2]) for k, v in rows.items()}})["plan"]
+            except ValueError: continue
+            tried += 1; dns = []
+            ns = [dict(id=i, name=f"n{i}", ip=f"ip{i}", joined=True, online=True, error=None, stats={"nginx": True}, certs={"a.com": {}}, health={"a.com": {"code": 200}}, month=dict(rx=0, tx=0), limit_gb=0,
+                       quality=dict(score=rnd.randrange(30, 400), hours=rnd.choice((0, 30, 72)), seen=72, isp={}, origin={"a.com": rnd.randrange(50, 600)})) for i in range(1, rnd.randrange(2, 9))]
+            for _ in range(2): dns = R.plan("a.com", dns, ns, rule)["want"]
+            again = R.plan("a.com", dns, ns, rule); self.assertIn(again["status"], ("ok", "watch"), rule); self.assertLessEqual(len(dns), rule["active"])
+
+    def test_guard_month_and_defaults(self):
+        _, one = self.node("one", "192.0.2.10"); n = lambda: self.store.one("SELECT * FROM nodes")
+        self.assertEqual((self.panel.guard_for(n())["day"], self.panel.guard_for(n())["month"]), (0, False))  # no allowance known: no cap
+        self.store.run("UPDATE nodes SET limit_gb=100"); self.assertEqual(self.panel.guard_for(n())["day"], 20 << 30)
+        self.store.run("UPDATE nodes SET limit_gb=1000"); self.assertEqual(self.panel.guard_for(n())["day"], 80 << 30)
+        self.store.run("INSERT INTO net VALUES(?,?,?,?)", P.now(), n()["id"], 0, 981 << 30); self.assertTrue(self.panel.guard_for(n())["month"])
+        self.panel.guard_save({"month": False}, "t"); self.assertFalse(self.panel.guard_for(n())["month"])
+
+    def test_log_and_limits_file(self):
+        root = self.root / "x"; use(root); A.MAX_LOG, keep = 100, A.MAX_LOG
+        try:
+            Path(A.LOG).write_text(self.line()); s = {}; A.collect_log(s); self.assertEqual((os.path.getsize(A.LOG), s["offset"]), (0, 0))
+            with open(A.LOG, "a") as f: f.write(self.line())
+            A.collect_log(s); self.assertEqual(sum(v[0] for v in s["pending"].values()), 2)
+        finally: A.MAX_LOG = keep
+        stock = "user www-data;\nevents {\n\tworker_connections 768;\n\t# multi_accept on;\n}\n"
+        Path(A.NGINX_CONF).write_text(stock); A.tune_nginx(); new = Path(A.NGINX_CONF).read_text()
+        self.assertIn("worker_connections 8192;", new); self.assertIn("worker_rlimit_nofile", new); A.tune_nginx(); self.assertEqual(new, Path(A.NGINX_CONF).read_text())
+        Path(A.NGINX_CONF).write_text(stock); (TMP / "reject").touch(); A.tune_nginx(); self.assertEqual(stock, Path(A.NGINX_CONF).read_text())
+        mine = stock.replace("768", "1000"); (TMP / "reject").unlink(); Path(A.NGINX_CONF).write_text(mine); A.tune_nginx(); self.assertEqual(mine, Path(A.NGINX_CONF).read_text())
+
+    def test_https_origin_name(self):
+        """The check must name the site, or servers with several sites refuse it."""
+        import ssl
+        make_cert(self.root / "c", "a.example.com"); names = []
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(self.root / "c/fullchain.pem", self.root / "c/privkey.pem"); ctx.sni_callback = lambda s, name, c: names.append(name)
+        srv = P.ThreadingHTTPServer(("127.0.0.1", 0), P.Handler); srv.handle_error = lambda *a: None; srv.socket = ctx.wrap_socket(srv.socket, server_side=True); srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, args=(.02,), daemon=True).start()
+        try: r = A.probe_one({"domain": "a.example.com", "origin_scheme": "https", "options": C.clean_options({})}, "127.0.0.1", srv.server_address[1])
+        finally: srv.shutdown(); srv.server_close()
+        self.assertEqual((r.get("code"), names), (200, ["a.example.com"]))
 
     def test_waf_patterns(self):
         hit = lambda u: next((k for k, p in C.WAF if re.search(p, u, re.I)), "")
@@ -550,6 +779,116 @@ class Test(unittest.TestCase):
         self.panel.delete_node(2, "t")
         use(r2)
         with self.assertRaises(OSError): n2.sync()   # removed node is refused
+
+    def test_node_update(self):
+        """The real download, swap and rollback; only systemd is played by small scripts."""
+        self.assertEqual((ROOT / "VERSION").read_text().strip(), C.VERSION)
+        root, agent = self.node("one", "192.0.2.1")
+        home = root / "opt/cdn-node"; home.mkdir(parents=True)
+        def install():
+            for f in A.PROGRAM: (home / f).write_text((ROOT / f).read_text() + "# old\n")
+        def build(): return P.hashlib.sha256(b"".join((home / f).read_bytes() for f in A.PROGRAM)).hexdigest()[:12]
+        py = "/usr/bin/python3"
+        one = f'import sys; sys.path.insert(0, "{home}"); import cdn_agent as A; A.PROVE = 4; A.Agent().sync()'
+        def systemctl(show="0", start=f"{py} -B -c '{one}'"):
+            tool("systemctl", f'echo "$*" >> {root}/calls\n[ "$1" = is-active ] && echo active; [ "$1" = show ] && echo {show}; [ "$*" = "restart cdn-node" ] && {start} >> {root}/out 2>&1; exit 0\n')
+        def run_swap(): return subprocess.run([py, "-B", "-c", f'import sys; sys.path.insert(0, "{root}/var/lib/cdn-node/update/old"); import cdn_agent as A; A.PROVE = 3; A.swap()'], env={**os.environ, "CDN_ROOT": str(root)}, capture_output=True, text=True)
+        self.addCleanup(tool, "systemctl", f'[ "$1" = is-active ] && echo active; [ "$1" = reload ] && echo r >> {TMP}/reloads; exit 0\n')
+        os.environ["CDN_ROOT"] = str(root); self.addCleanup(os.environ.pop, "CDN_ROOT")
+        tool("systemd-run", f'echo "$*" > {root}/unit; exit 0\n'); self.addCleanup((BIN / "systemd-run").unlink)
+        cookie, view = self.login(), lambda: self.panel.nodes_view()[0]
+        # up to date: nothing to do
+        agent.sync(); self.assertFalse(view()["old"])
+        self.assertEqual(self.req("POST", "/api/nodes/update", {}, cookie)[0], 409)
+        def start():
+            install(); agent.build = build(); agent.sync()
+            self.assertTrue(view()["can_update"])
+            self.assertEqual(self.req("POST", "/api/nodes/update", {}, cookie)[:2], (200, {"count": 1}))
+            self.assertEqual(self.req("POST", "/api/nodes/1/update", {}, cookie)[0], 409)  # already on its way
+            self.assertTrue(agent.sync()); self.assertEqual(view()["update"]["state"], "go")
+        # success
+        systemctl(); start()
+        self.assertIn("update/old/cdn_agent.py swap", (root / "unit").read_text())
+        self.assertEqual((root / "var/lib/cdn-node/update/old/cdn_agent.py").read_text(), (home / "cdn_agent.py").read_text())
+        r = run_swap(); self.assertEqual(r.returncode, 0, r.stderr + (root / "out").read_text())
+        self.assertEqual((home / "cdn_agent.py").read_text(), (ROOT / "cdn_agent.py").read_text(), (root / "out").read_text())
+        self.assertEqual(A.read_json(A.UPDATE + "/status.json")["state"], "done")
+        agent.build = build(); agent.sync()
+        self.assertEqual(view()["update"]["state"], "done"); self.assertFalse(view()["old"])
+        self.assertFalse(os.path.exists(A.UPDATE + "/plan.json"))
+        # the new version crashes, then: it runs but never reaches the panel, then: it cannot write the nginx configuration
+        for how, why in ((dict(show="1", start="false"), "没有正常启动"), (dict(start="true"), "没能和面板同步"), (None, "不能更新 Nginx 配置")):
+            with self.subTest(why=why):
+                systemctl(**(how or {})); start(); (root / "calls").unlink(missing_ok=True)
+                if how is None:
+                    self.panel.save_site({**SITE, "domain": "b.example.com"}, "t"); (TMP / "reject").touch()
+                r = run_swap(); self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertTrue((home / "cdn_agent.py").read_text().endswith("# old\n"))
+                self.assertEqual([x for x in (root / "calls").read_text().splitlines() if x == "restart cdn-node"], ["restart cdn-node"] * 2)
+                (TMP / "reject").unlink(missing_ok=True); agent.sync()
+                self.assertEqual(view()["update"]["state"], "failed"); self.assertIn(why, view()["update"]["message"]); self.assertIn("已恢复旧版", view()["update"]["message"])
+                self.assertNotIn("update", self.panel.sync(agent.cfg["token"], {"stats": {}}))  # not tried again by itself
+        # a changed file on the way, or no systemd-run: nothing is touched
+        real = P.STATIC["/cdn_agent.py"]
+        P.STATIC["/cdn_agent.py"] = ("cdn_common.py", "text/plain")
+        try: start()
+        finally: P.STATIC["/cdn_agent.py"] = real
+        agent.sync(); self.assertIn("不一致", view()["update"]["message"]); self.assertTrue((home / "cdn_agent.py").read_text().endswith("# old\n"))
+        tool("systemd-run", "echo nope; exit 1\n"); start(); agent.sync(); self.assertIn("nope", view()["update"]["message"])
+
+    def test_update_order(self):
+        """One machine at a time, the main one last, and a failure stops the rest."""
+        tokens = []
+        for i in (1, 2, 3, 4):
+            _, a = self.node(f"n{i}", f"192.0.2.{i}"); tokens.append(a.cfg["token"])
+        old = {"stats": {"build": "x", "version": "1.0"}}
+        sync = lambda i, **b: self.panel.sync(tokens[i - 1], {**old, **b}).get("update")
+        state = lambda: [n["update"].get("state") for n in sorted(self.panel.nodes_view(), key=lambda n: n["id"])]
+        for i in (1, 2, 3): sync(i)
+        self.panel.sync(tokens[3], {"stats": {}})  # too old to update itself
+        self.assertEqual([n["can_update"] for n in sorted(self.panel.nodes_view(), key=lambda n: n["id"])], [True, True, True, False])
+        self.assertEqual(self.panel.update_nodes("t"), {"count": 3})
+        with self.assertRaises(P.ApiError): self.panel.update_nodes("t", 4)
+        self.assertIsNone(sync(1)); self.assertIsNone(sync(3))
+        job = sync(2); self.assertEqual(job["build"], P.node_build()); self.assertEqual(sync(2)["id"], job["id"])
+        self.assertIsNone(sync(3)); self.assertEqual(state(), ["wait", "go", "wait", None])
+        self.assertIsNone(sync(2, update={"id": "other", "state": "failed"} | {"id": job["id"], "state": "done"}))
+        self.assertIsNone(sync(1)); self.store.run("UPDATE nodes SET last_seen=0 WHERE id=3")
+        self.assertIsNotNone(sync(1))  # 3 is offline and does not hold up the others
+        self.assertIsNone(sync(3)); self.panel.sync(tokens[0], {"stats": {"build": P.node_build(), "version": C.VERSION}})
+        self.assertIsNotNone(sync(3)); self.assertEqual(state(), ["done", "done", "go", None])
+        self.assertEqual(self.panel.update_nodes("t"), {"count": 1})  # 2 still reports the old program
+        up = json.loads(self.store.one("SELECT upd FROM nodes WHERE id=3")["upd"]); self.store.run("UPDATE nodes SET upd=? WHERE id=3", json.dumps({**up, "at": P.now() - 601}))
+        self.assertEqual(state(), ["done", "failed", "failed", None])
+        self.assertIn("n3", self.panel.nodes_view()[1]["update"]["message"])
+
+    def test_panel_update(self):
+        up, cookie = self.panel.updater, self.login()
+        P.UPDATES = str(self.root / "u"); os.makedirs(P.UPDATES); self.addCleanup(up.__class__.status.__globals__.update, UPDATES="/var/lib/cdn-panel-update")
+        answers = {"VERSION": "9.0.0", "main": "a" * 40}
+        def fetch(url, accept=""):
+            got = answers[url.rsplit("/", 1)[1]]
+            if isinstance(got, Exception): raise got
+            return got
+        up.fetch = fetch
+        post = lambda **b: self.req("POST", "/api/update", {"password": "correct horse 1", "nodes": True, **b}, cookie)
+        view = lambda: (setattr(up, "latest", {"at": 0}), self.req("GET", "/api/update", None, cookie)[1])[1]
+        self.assertEqual(self.req("GET", "/api/update")[0], 401); self.assertEqual(self.req("POST", "/api/update", {})[0], 401)
+        self.assertEqual(post(password="no")[0], 403)
+        self.assertFalse(view()["ready"]); self.assertEqual(post()[0], 409); self.assertFalse(os.path.exists(up.request))
+        (Path(P.UPDATES) / "ready").touch()
+        self.assertTrue(view()["available"])
+        self.assertEqual(post()[0], 200); self.assertEqual(os.path.getsize(up.request), 0); self.assertEqual(view()["state"], "wait"); self.assertEqual(post()[0], 409)
+        self.assertEqual(self.store.get("update_nodes"), "1")
+        os.utime(up.request, (1, 1)); self.assertEqual(view()["state"], "failed"); self.assertFalse(os.path.exists(up.request))
+        status = Path(P.UPDATES) / "status.json"
+        for text, want in (('{"state":"applying","message":"m","at":%d}' % P.now(), "applying"), ('{"state":"applying","at":1}', "failed"), ('{"state":"done","at":1}', "done"), ("[]", ""), ("{", ""), ('{"state":"evil","at":1}', "")):
+            status.write_text(text); self.assertEqual(view()["state"], want, text)
+        answers["VERSION"] = "0.9"; v = view(); self.assertTrue(v["older"]); self.assertFalse(v["available"]); self.assertIn("还旧", post()[1]["error"])
+        answers["VERSION"] = C.VERSION; self.assertFalse(view()["available"])
+        answers["main"] = P.urllib.error.HTTPError("u", 404, "", {}, None); self.assertIn("私有", view()["latest"]["error"]); self.assertEqual(post()[0], 409)
+        answers["main"] = "<html>"; self.assertIn("error", view()["latest"]); answers["main"] = OSError("refused"); self.assertIn("连不上", view()["latest"]["error"])
+        self.assertFalse(os.path.exists(up.request))
 
     def test_bad_pair_ignored(self):
         use(self.root / "x"); make_cert(self.root / "k1", "a.example.com"); make_cert(self.root / "k2", "a.example.com")

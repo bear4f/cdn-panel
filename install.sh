@@ -3,9 +3,8 @@
 # https://github.com/bear4f/cdn-panel
 set -uo pipefail
 
-REPO="${CDN_REPO:-bear4f/cdn-panel}"
-BRANCH="${CDN_BRANCH:-main}"
 APP=/opt/cdn-panel DATA=/var/lib/cdn-panel ENV=/etc/cdn-panel.env
+UPDATES=/var/lib/cdn-panel-update
 BACKUPS=/var/backups/cdn-panel
 WEB=/etc/nginx/conf.d/cdn-panel-web.conf
 NODE=/opt/cdn-node NODE_CONF=/etc/cdn-node/config.json
@@ -40,6 +39,9 @@ has_node() { [ -f "$NODE/cdn_agent.py" ] && [ -f "$NODE_CONF" ]; }
 need_panel() { has_panel || die "这台机器还没有安装面板"; }
 need_node() { has_node || die "这台机器还不是节点"; }
 setting() { sed -n "s/^$1=//p" "$ENV" 2>/dev/null; }
+REPO="${CDN_REPO:-$(setting CDN_REPO)}"; REPO="${REPO:-bear4f/cdn-panel}"
+BRANCH="${CDN_BRANCH:-$(setting CDN_BRANCH)}"; BRANCH="${BRANCH:-main}"
+MIRROR="${CDN_MIRROR:-$(setting CDN_MIRROR)}"
 version() { cat "$1/VERSION" 2>/dev/null || echo 旧版; }
 free_port() { ! ss -ltnH "( sport = :$1 )" | grep -q .; }
 
@@ -62,9 +64,11 @@ fetch() {  # puts a checked copy of the program in $SRC
   else
     TMP="$(mktemp -d)"; SRC="$TMP/src"; mkdir "$SRC"
     say "正在下载程序…"
-    curl -fsSL --retry 3 --connect-timeout 15 -m 180 "${CDN_MIRROR:-}https://github.com/$REPO/archive/refs/heads/$BRANCH.tar.gz" -o "$TMP/src.tgz" ||
-      die "下载失败，请检查这台机器能否访问 github.com"
+    curl -fsSL --retry 3 --connect-timeout 15 -m 180 "${MIRROR}https://github.com/$REPO/archive/refs/heads/$BRANCH.tar.gz" -o "$TMP/src.tgz" ||
+      die "下载失败，请检查这台机器能否访问 github.com，以及 $REPO 是不是公开仓库"
     tar -xzf "$TMP/src.tgz" -C "$SRC" --strip-components=1 --no-same-owner || die "下载的文件不完整，请重试"
+    # GitHub records in the archive which commit it was made from
+    /usr/bin/python3 -c 'import sys, tarfile; print(tarfile.open(sys.argv[1]).pax_headers.get("comment", ""))' "$TMP/src.tgz" | grep -Ex '[0-9a-f]{40}' > "$SRC/COMMIT" || rm -f "$SRC/COMMIT"
   fi
   [ -f "$SRC/VERSION" ] && [ -f "$SRC/deploy/install-panel.sh" ] || die "下载的文件不完整，请重试"
   /usr/bin/python3 - "$SRC"/cdn_*.py <<'P' || die "下载的程序有错误，已停止，没有做任何改动"
@@ -263,7 +267,13 @@ set_password() {
 do_update() {
   need_root; need_panel; packages; fetch
   local old new; old="$(version "$APP")"; new="$(version "$SRC")"
-  if [ "$FORCE" = 0 ] && [ "$old" = "$new" ] && same_files; then ok "已经是最新版（$new）"; return 0; fi
+  if [ "$FORCE" = 0 ] && [ "$old" = "$new" ] && same_files; then
+    [ ! -f "$SRC/COMMIT" ] || install -m 644 "$SRC/COMMIT" "$APP/COMMIT"
+    ok "已经是最新版（$new）"; return 0
+  fi
+  if [ "$FORCE" = 0 ] && [ "$old" != "$new" ] && [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -1)" = "$old" ] && [ "$old" != 旧版 ]; then
+    die "下载到的版本（$new）比现在用的（$old）还旧，没有更新。确实要换回旧版请加 --force"
+  fi
   say "当前 $old → 新版 $new"
   sure "现在更新吗？网站访问不受影响" y || return 0
   save update || die "备份失败，没有更新"
@@ -272,12 +282,34 @@ do_update() {
     ok "已更新到 $new"
     prune
     if has_node; then update_node; fi
-    say "其他节点请分别登录后运行 ${B}cdn-panel node-update${N}"
+    say "其他节点可以在面板“自建节点”页一键更新"
   else
     warn "新版没有正常启动，正在恢复"
     if put_back "$SAVED"; then die "已恢复到更新前的版本（$old）"; fi
     die "自动恢复失败，备份在 $SAVED，请查看 journalctl -u cdn-panel"
   fi
+}
+
+# Started by cdn-panel-update.path after someone presses "更新面板" on the web page. The page can only ask;
+# what happens is always the official update above. Its progress goes to a directory only root can write.
+do_self_update() {
+  need_root; need_panel
+  local out="$UPDATES/last.log"
+  install -d -m 755 "$UPDATES"
+  report applying "正在下载并更新面板"
+  rm -rf "$DATA/update-request"  # before the update, so that a restart cannot loop it
+  if "$SELF" update --yes >"$out" 2>&1; then report "done" "$(grep -E '^✓ 已(更新到|经是)' "$out" | tail -1 | sed 's/^[^ ]* //')"
+  else report failed "$(grep '^✗' "$out" | tail -1 | sed 's/^[^ ]* //' | grep . || echo '更新失败，请用 SSH 登录后运行 cdn-panel update 查看原因')"; return 1; fi
+}
+report() {
+  /usr/bin/python3 - "$UPDATES/status.json" "$1" "$2" <<'P'
+import json, os, sys, time
+path, state, message = sys.argv[1:]
+with open(path + ".new", "w", encoding="utf-8") as f:
+    json.dump({"state": state, "message": message[:300], "at": int(time.time())}, f)
+os.chmod(path + ".new", 0o644)
+os.replace(path + ".new", path)
+P
 }
 
 same_files() {
@@ -296,10 +328,10 @@ do_uninstall() {
   sure "确定卸载面板吗？" || { say "已取消"; return 0; }
   save uninstall || die "备份失败，没有卸载"
   ok "数据已备份到 $SAVED"
-  systemctl disable -q --now cdn-panel
-  rm -f /etc/systemd/system/cdn-panel.service /usr/local/bin/cdnctl "$ENV"
+  systemctl disable -q --now cdn-panel cdn-panel-update.path
+  rm -f /etc/systemd/system/cdn-panel.service /etc/systemd/system/cdn-panel-update.{path,service} /usr/local/bin/cdnctl "$ENV"
   systemctl daemon-reload
-  rm -rf "$APP"
+  rm -rf "$APP" "$UPDATES"
   if [ -f "$WEB" ]; then rm -f "$WEB"; nginx -t >/dev/null 2>&1 && systemctl reload nginx; fi
   if [ "$PURGE" = 0 ] && [ "$YES" = 0 ]; then
     local a; answer a "数据还保留着，重新安装可以接着用。要一起删除请输入“删除”，否则直接回车"
@@ -403,6 +435,7 @@ update_node() {
   if cmp -s "$tmp/cdn_agent.py" "$NODE/cdn_agent.py" && cmp -s "$tmp/cdn_common.py" "$NODE/cdn_common.py"; then
     rm -rf "$tmp"; ok "节点程序已经是最新版"; return 0
   fi
+  command -v nft >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -q nftables >/dev/null 2>&1 || warn "没能安装 nftables，不能自动封禁 IP"
   mkdir "$tmp/old"; cp -a "$NODE"/cdn_*.py "$tmp/old/"
   install -m 644 "$tmp"/cdn_*.py "$NODE/"
   systemctl restart cdn-node; sleep 6
@@ -425,6 +458,8 @@ do_node_uninstall() {
   for f in /etc/nginx/sites-enabled/cdn-*.conf /etc/nginx/conf.d/cdn-http.conf; do
     if [ -f "$f" ] && grep -q '# managed-by: cdn-node' "$f"; then rm -f "$f"; fi
   done
+  ! command -v nft >/dev/null || nft delete table inet cdn_guard 2>/dev/null || true
+  sed -i -e 's/worker_connections 8192; # cdn-node: was 768/worker_connections 768;/' -e '/# cdn-node$/d' /etc/nginx/nginx.conf
   if nginx -t >/dev/null 2>&1; then systemctl reload nginx; else warn "Nginx 配置检查没有通过，请运行 nginx -t 查看"; fi
   rm -rf "$NODE" /etc/cdn-node /var/lib/cdn-node /var/cache/nginx/cdn; rm -f /var/log/nginx/cdn-stats.log*
   has_panel || rm -f "$SELF"
@@ -502,7 +537,7 @@ main() {
     esac; shift
   done
   case "$cmd" in
-    "") menu;; install) do_install;; update) do_update;; uninstall) do_uninstall;; passwd) do_passwd;; domain) do_domain;;
+    "") menu;; install) do_install;; update) do_update;; self-update) do_self_update;; uninstall) do_uninstall;; passwd) do_passwd;; domain) do_domain;;
     backup) do_backup;; restore) do_restore "${rest[@]:-}";; status) do_status;; restart) do_restart;; logs) do_logs "${rest[@]:-}";;
     node-add) add_node;; node-join) do_join "${rest[@]:-}";; node-update) do_node_update;; node-uninstall) do_node_uninstall;;
     help) usage;; *) usage; exit 1;;

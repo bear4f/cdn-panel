@@ -4,24 +4,24 @@ Rules, in order:
  1. A node must be healthy: online, config applied, nginx running, certificate present,
     origin reachable, monthly traffic below the point set for that node (90% of its limit by default).
     If traffic is the only thing wrong with every node, the one with most left keeps serving.
- 2. A new node is only a backup until it has been measured for 24 hours (one evening peak included).
+ 2. A new node is only a backup until it has been measured for a day (one evening peak included).
  3. Nodes are ranked by measured cost, never by country: latency to the three mainland carriers
-    plus 20 ms per 1% loss, taken from the worse hours of the last 3 days, plus the extra
+    plus a penalty for loss, taken from the worse hours of the last days, plus the extra
     time that node needs to reach the site's origin.
  4. The best node serves; a second one joins only when it is nearly as good. The rest are backups.
  5. A node already in use is kept unless another is clearly better, so DNS does not flap.
+The numbers come from the page; their defaults are in cdn_common.TUNE["plan"].
 """
 import cdn_common as c
 
-WINDOW, MATURE = 72 * 3600, 24
-LOSS_MS, JOIN_MS, STAY_MS, MAX_ACTIVE = 20, 20, 35, 2
+RULE = c.tune()["plan"]
 CUT = {"n": 90, "unit": "%"}
 SPENT = "流量用到了设定值"
 
 
-def quality(rows, now):
+def quality(rows, now, rule=RULE):
     """rows: dicts ts,node,target,sent,recv,ms -> {node: {score, hours, isp:{name:{ms,loss}}, origin:{domain:ms}}}"""
-    rows = [r for r in rows if r["ts"] > now - WINDOW]
+    rows = [r for r in rows if r["ts"] > now - rule["window"] * 3600]
     # a carrier that answers nobody says nothing about any node
     alive = {r["target"].split("/")[0] for r in rows if "/" in r["target"] and r["recv"]}
     out, by_node = {}, {}
@@ -33,7 +33,7 @@ def quality(rows, now):
             isp = r["target"].split("/")[0]
             if "/" in r["target"] and isp in alive and r["sent"]:
                 hours.setdefault(r["ts"], {}).setdefault(isp, []).append(r)
-        scores = sorted(sum(_cost(t) for t in h.values()) / len(h) for h in hours.values())
+        scores = sorted(sum(_cost(t, rule["loss"]) for t in h.values()) / len(h) for h in hours.values())
         day = [r for r in mine if r["ts"] > now - 86400]
         isps = {}
         for isp in c.PING_TARGETS:
@@ -52,7 +52,7 @@ def quality(rows, now):
                 o = origin.setdefault(r["target"][2:], [0, 0])
                 o[0] += r["ms"]
                 o[1] += r["recv"]
-        out[node] = {"score": round(scores[int((len(scores) - 1) * .8)]) if scores else None, "hours": len(scores), "seen": len({r["ts"] for r in mine}),
+        out[node] = {"score": round(scores[int((len(scores) - 1) * rule["worse"] / 100)]) if scores else None, "hours": len(scores), "seen": len({r["ts"] for r in mine}),
                      "isp": isps, "origin": {d: round(a / b) for d, (a, b) in origin.items()}}
     return out
 
@@ -64,9 +64,9 @@ def _measure(targets):
     return (sum(got) / len(got) if got else None), loss
 
 
-def _cost(targets):
+def _cost(targets, penalty):
     ms, loss = _measure(targets)
-    return 2000 if ms is None else ms + loss * LOSS_MS
+    return 2000 if ms is None else ms + loss * penalty
 
 
 def blocked(node, domain, any_cert, any_origin):
@@ -112,15 +112,15 @@ def over_limit(node):
     return used_up(*usage(node), node.get("cut"))
 
 
-def _choose(pool, used):
+def _choose(pool, used, rule):
     cost = lambda i: i["cost"] if i["cost"] is not None else 9999
-    best = min(pool, key=lambda i: (cost(i) * .85 - 10 if i["id"] in used else cost(i), i["id"]))
-    near = sorted((i for i in pool if i is not best and cost(i) - cost(best) <= (STAY_MS if i["id"] in used else JOIN_MS)),
+    best = min(pool, key=lambda i: (cost(i) * (1 - rule["edge"] / 100) - rule["edge_ms"] if i["id"] in used else cost(i), i["id"]))
+    near = sorted((i for i in pool if i is not best and cost(i) - cost(best) <= rule["stay" if i["id"] in used else "join"]),
                   key=lambda i: (i["id"] not in used, cost(i), i["id"]))
-    return [best] + near[:MAX_ACTIVE - 1]
+    return [best] + near[:rule["active"] - 1]
 
 
-def plan(domain, dns_ips, nodes):
+def plan(domain, dns_ips, nodes, rule=RULE):
     """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why}]}"""
     any_cert = any(domain in n["certs"] for n in nodes if n["online"])
     any_origin = any(origin_ok(n["health"][domain]) for n in nodes if n["online"] and domain in n["health"])
@@ -145,7 +145,7 @@ def plan(domain, dns_ips, nodes):
             # a request is roughly two round trips in the health check, one on a warm connection
             item["cost"] = q["score"] + (round((q["origin"][domain] - min(known)) / 2) if domain in q.get("origin", {}) else 0)
         # a machine whose pings never work has been here long enough too, it just has no score
-        item["mature"] = q.get("hours", 0) >= MATURE or (q.get("score") is None and q.get("seen", 0) >= MATURE)
+        item["mature"] = q.get("hours", 0) >= rule["mature"] or (q.get("score") is None and q.get("seen", 0) >= rule["mature"])
         item["used"] = n["ip"] in dns_ips
     items, order = [i for _, _, i in ready], {"active": 0, "backup": 1, "new": 2, "off": 3}
     done = lambda status, want: {"status": status, "want": want, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why")} for i in
@@ -162,7 +162,7 @@ def plan(domain, dns_ips, nodes):
                [i for i in items if i["cost"] is not None] or [min(items, key=lambda i: (not i["used"], i["id"]))]
         want, now = None, {i["id"] for i in pool if i["used"]}
         for _ in range(5):  # settle here, so that following the advice never leads to another piece of advice
-            want = _choose(pool, now)
+            want = _choose(pool, now, rule)
             if {i["id"] for i in want} == now:
                 break
             now = {i["id"] for i in want}
@@ -170,6 +170,6 @@ def plan(domain, dns_ips, nodes):
         i["role"] = "active"
     for i in items:
         if i["role"] == "backup" and not i["mature"]:
-            i["role"], i["why"] = "new", "测量不足 24 小时，先做备用"
+            i["role"], i["why"] = "new", f"测量不足 {rule['mature']} 小时，先做备用"
     ips = [i["ip"] for i in want]
     return done("change" if set(dns_ips) != set(ips) else "watch" if watch else "ok", ips)

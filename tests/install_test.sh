@@ -56,6 +56,26 @@ echo 10.0.0 > /root/next/VERSION; echo 'raise SystemExit("broken")' > /root/next
 no env CDN_SRC=/root/next cdn-panel update --yes
 [ "$(cat /opt/cdn-panel/VERSION)" = 9.9.9 ]; get https://$D/healthz; login first-password-1 https://$D
 echo 'def broken(:' > /root/next/cdn_rules.py; no env CDN_SRC=/root/next cdn-panel update --yes; get https://$D/healthz
+no env CDN_SRC="$CDN_SRC" cdn-panel update --yes; [ "$(cat /opt/cdn-panel/VERSION)" = 9.9.9 ]  # never an older one
+
+step "update asked for on the web page: good, then broken"
+told() { for _ in $(seq 60); do grep -q "\"$1\"" /var/lib/cdn-panel-update/status.json 2>/dev/null && return 0; sleep 1; done; cat /var/lib/cdn-panel-update/*; return 1; }
+ask() { rm -f /var/lib/cdn-panel-update/status.json; runuser -u cdnpanel -- touch /var/lib/cdn-panel/update-request; }
+mkdir -p /etc/systemd/system/cdn-panel-update.service.d
+printf '[Service]\nEnvironment=CDN_SRC=/root/next\n' > /etc/systemd/system/cdn-panel-update.service.d/test.conf; systemctl daemon-reload
+no runuser -u cdnpanel -- touch /var/lib/cdn-panel-update/status.json
+cp "$CDN_SRC/cdn_rules.py" /root/next/; echo 11.0.0 > /root/next/VERSION
+ask; told "done"; [ "$(cat /opt/cdn-panel/VERSION)" = 11.0.0 ]; gone /var/lib/cdn-panel/update-request; login first-password-1 https://$D
+echo 12.0.0 > /root/next/VERSION; echo 'raise SystemExit("broken")' > /root/next/cdn_rules.py
+ask; told failed; [ "$(cat /opt/cdn-panel/VERSION)" = 11.0.0 ]; login first-password-1 https://$D
+rm -r /etc/systemd/system/cdn-panel-update.service.d; systemctl daemon-reload
+
+step "update the node from the panel: good, then broken"
+node_is() { for _ in $(seq 90); do cdnctl status | grep -q "\"state\": \"$1\"" && return 0; sleep 2; done; cdnctl status | grep -A6 '"update"'; return 1; }
+sleep 25; cp /opt/cdn-panel/cdn_agent.py /root/agent; echo '# web' >> /opt/cdn-panel/cdn_agent.py
+cdnctl node-update; node_is "done"; tail -1 /opt/cdn-node/cdn_agent.py | grep '# web'
+echo 'raise SystemExit("broken")' > /opt/cdn-panel/cdn_agent.py; cdnctl node-update; node_is failed
+tail -1 /opt/cdn-node/cdn_agent.py | grep '# web'; systemctl is-active cdn-node; cp /root/agent /opt/cdn-panel/cdn_agent.py
 
 step "back up, change, restore"
 cdn-panel backup; SAVED="$(ls -d /var/backups/cdn-panel/* | grep -v -- '-update$' | tail -1)"
@@ -71,7 +91,7 @@ sleep 1; get https://$D/healthz
 
 step "remove the panel, install again with the kept data, remove everything"
 cdn-panel uninstall --yes
-gone /opt/cdn-panel /etc/cdn-panel.env /usr/local/bin/cdnctl /usr/local/bin/cdn-panel /etc/nginx/conf.d/cdn-panel-web.conf
+gone /var/lib/cdn-panel-update /etc/systemd/system/cdn-panel-update.path /opt/cdn-panel /etc/cdn-panel.env /usr/local/bin/cdnctl /usr/local/bin/cdn-panel /etc/nginx/conf.d/cdn-panel-web.conf
 [ -f /var/lib/cdn-panel/panel.db ]
 bash install.sh install --yes --url https://$D --listen 127.0.0.1:9500
 login first-password-1 http://127.0.0.1:9500

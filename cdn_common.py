@@ -7,8 +7,9 @@ import hashlib
 import ipaddress
 import re
 import time
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
+VERSION = "1.3.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -82,8 +83,121 @@ DEFAULTS = {
     "hotlink": False, "hotlink_allow": [], "hotlink_empty": True,
     "waf": "log", "waf_skip": [], "limits": [],
     "rules": [], "res_headers": [], "req_headers": [], "sec_headers": False, "hide_origin": False,
-    "host_header": "", "origin_verify": False, "origins": [], "sticky": False,
+    "host_header": "", "origin_verify": False, "origins": [], "sticky": False, "guard": "auto",
 }
+# Every number behind the protection and the node assignment, with the range the page accepts. The panel stores what
+# differs from the default; nodes check the values again. A page of one site can fire many requests, and a school or a
+# hospital often shares a single address, so the limits for normal times are generous.
+# key: (default, low, high, unit, name, hint). Unit "开关" is 0 or 1. Where `low` is 0 and a floor is given after the
+# hint, 0 turns that single rule off and any other value starts at the floor.
+TUNE = {
+    "auto": ("平时的访问限制", "按每个 IP、每个域名分别计算。学校、医院常常很多人共用一个 IP，不要设得太低", {
+        "dyn": (20, 3, 1000, "次/秒", "网页和接口", "一个 IP 每秒最多多少次，不含图片等静态文件"),
+        "dyn_burst": (120, 10, 5000, "次", "网页和接口可瞬间超出", "打开复杂网页时会一下发很多请求，超出这个数才会被拒绝"),
+        "all": (100, 20, 5000, "次/秒", "全部请求", "包含图片、样式和脚本"),
+        "all_burst": (500, 50, 20000, "次", "全部请求可瞬间超出", ""),
+        "conn": (200, 130, 5000, "个", "同时进行的请求", "浏览器最多同时发 128 个，所以不能低于 130"),
+        "site": (1500, 100, 7000, "个", "整个域名同时进行的请求", "所有访客合计，防止一个域名拖垮整台机器"),
+    }),
+    "strict": ("被刷时的访问限制", "某个域名被大量访问时自动换成这一组；把域名设为“一直严格”时也用这一组", {
+        "dyn": (5, 1, 1000, "次/秒", "网页和接口", ""),
+        "dyn_burst": (40, 5, 5000, "次", "网页和接口可瞬间超出", ""),
+        "all": (40, 10, 5000, "次/秒", "全部请求", ""),
+        "all_burst": (200, 30, 20000, "次", "全部请求可瞬间超出", ""),
+        "conn": (130, 130, 5000, "个", "同时进行的请求", ""),
+        "site": (800, 50, 7000, "个", "整个域名同时进行的请求", ""),
+        "check": (1, 0, 1, "开关", "访客先通过浏览器验证", "约 1 秒，自动完成。能挡住大多数刷流量的程序，接口和静态文件不验证"),
+    }),
+    "ban": ("自动封禁 IP", "一台节点发现，全部节点一起封。次数填 0 表示不用这一项", {
+        "fast": (200, 0, 100000, "次", "请求太快：被拒绝多少次就封", "约 2 分钟内因为太快被拒绝的次数", 30),
+        "fast_min": (10, 1, 10080, "分钟", "请求太快：封多久", ""),
+        "scans": (20, 0, 100000, "次", "扫描漏洞：多少次就封", "约 6 分钟内探测敏感文件、目录穿越等的次数", 3),
+        "scans_min": (60, 1, 10080, "分钟", "扫描漏洞：封多久", ""),
+        "missing": (300, 0, 100000, "次", "试探不存在的网址：多少次就封", "约 6 分钟内打开不存在网址的次数", 30),
+        "missing_min": (60, 1, 10080, "分钟", "试探不存在的网址：封多久", ""),
+        "checks": (120, 0, 100000, "次", "不通过浏览器验证：多少次就封", "约 2 分钟内一直停在验证页的次数", 20),
+        "checks_min": (30, 1, 10080, "分钟", "不通过浏览器验证：封多久", ""),
+        "down_gb": (10, 0, 10000, "GB", "下载过多：多少流量就封", "约 6 分钟内。每天流量上限的六分之一比它大时，按大的算", 1),
+        "down_min": (60, 1, 10080, "分钟", "下载过多：封多久", ""),
+        "grow": (6, 1, 20, "倍", "再犯时间乘以", "一天内再次被封，时间按这个倍数加长。1 表示不加长"),
+        "max_h": (24, 1, 168, "小时", "最长封多久", ""),
+    }),
+    "flood": ("怎样算被刷", "达到任意一条，这个域名就换成“被刷时的访问限制”。其他域名不受影响", {
+        "req": (3000, 300, 1000000, "次/分钟", "请求量至少达到", "低于这个数不算被刷"),
+        "times": (8, 2, 100, "倍", "并且超过平时的", "节点会慢慢记住每个域名平时的访问量"),
+        "refused": (1000, 0, 1000000, "次/分钟", "被拒绝的请求达到", "填 0 表示不用这一条", 100),
+        "broken": (300, 0, 1000000, "次/分钟", "源站出错达到", "并且每分钟请求超过 1000 次。填 0 表示不用这一条", 30),
+        "gb": (20, 0, 10000, "GB", "几分钟内流量达到", "每天流量上限的四分之一比它大时，按大的算。填 0 表示不用这一条", 1),
+        "calm": (10, 1, 1440, "分钟", "平静多久后恢复", ""),
+    }),
+    "fw": ("防火墙新建连接", "在系统防火墙里限制，挡住不停新建连接的攻击。对整台节点的 80 和 443 端口生效", {
+        "rate": (50, 10, 10000, "个/秒", "一个 IP 每秒新建连接", ""),
+        "burst": (300, 50, 60000, "个", "可瞬间超出", ""),
+    }),
+    "cap": ("流量上限的算法", "每台机器每天的上限没有手动填写时，按这里自动计算", {
+        "share": (8, 1, 100, "%", "每天最多用每月流量的", ""),
+        "least": (20, 1, 100000, "GB", "每天至少给", ""),
+        "stop": (98, 50, 100, "%", "每月用到多少停止服务", "避免超量扣费。总开关在“概览”里"),
+    }),
+    "plan": ("节点分配", "决定每个域名该用哪几台节点。分数越低越好，1 分约等于 1 毫秒", {
+        "loss": (20, 0, 500, "分", "每 1% 丢包加", ""),
+        "worse": (80, 50, 100, "%", "按较差时段打分", "80 表示取最近几天里排在 80% 位置的较差时段。50 是中间水平，100 是最差的一小时"),
+        "window": (72, 24, 168, "小时", "参考最近多久的测量", ""),
+        "mature": (24, 1, 72, "小时", "新机器先观察", "建议包含一次晚高峰"),
+        "active": (2, 1, 5, "台", "一个域名最多同时用", ""),
+        "join": (20, 0, 500, "分", "差距多少以内可以一起用", ""),
+        "stay": (35, 0, 1000, "分", "已在用的放宽到", "不能小于上一项，否则会来回切换"),
+        "edge": (15, 0, 80, "%", "新节点要好多少才换（比例）", "两项都要达到，避免频繁切换"),
+        "edge_ms": (10, 0, 500, "分", "新节点要好多少才换（分）", ""),
+    }),
+}
+# Ready-made sets for the first five groups; what is not named keeps its default.
+PRESETS = {
+    "loose": ("宽松", "误伤最少，适合访客多、共用 IP 多的网站", {
+        "auto": {"dyn": 40, "dyn_burst": 240, "all": 200, "all_burst": 1000, "conn": 400, "site": 3000},
+        "strict": {"dyn": 10, "dyn_burst": 80, "all": 80, "all_burst": 400, "conn": 200, "site": 1500},
+        "ban": {"fast": 500, "fast_min": 5, "scans": 40, "scans_min": 30, "missing": 600, "missing_min": 30, "checks": 240, "checks_min": 15, "down_gb": 20, "down_min": 30},
+        "flood": {"req": 6000, "refused": 2000, "broken": 600, "gb": 40}, "fw": {"rate": 100, "burst": 600}}),
+    "normal": ("推荐", "默认的一套，适合大多数网站", {}),
+    "tight": ("严格", "更早限制和封禁，适合经常被攻击的网站", {
+        "auto": {"dyn": 10, "dyn_burst": 60, "all": 60, "all_burst": 300, "conn": 150, "site": 1000},
+        "strict": {"dyn": 3, "dyn_burst": 20, "all": 25, "all_burst": 130, "site": 500},
+        "ban": {"fast": 100, "fast_min": 30, "scans": 10, "scans_min": 360, "missing": 150, "missing_min": 120, "checks": 60, "checks_min": 60, "down_min": 120},
+        "flood": {"req": 1500, "times": 5, "refused": 500, "broken": 150, "gb": 10, "calm": 20}, "fw": {"rate": 30, "burst": 150}}),
+}
+
+
+def tune(raw=None, strict=True):
+    """-> every value of every group, defaults filled in. Not strict (on a node): what cannot be used falls back to its default."""
+    raw, out = raw if isinstance(raw, dict) else {}, {}
+    for g, (title, _, rows) in TUNE.items():
+        given = raw.get(g) if isinstance(raw.get(g), dict) else {}
+        out[g] = {}
+        for k, (default, low, high, unit, name, _, *floor) in rows.items():
+            try:
+                v = out[g][k] = clean_int(given.get(k, default), low, high, f"“{title}”里的“{name}”")
+                if floor and 0 < v < floor[0]:
+                    raise ValueError(f"“{title}”里的“{name}”要么填 0（不用这一项），要么至少 {floor[0]}")
+            except ValueError:
+                if strict:
+                    raise
+                out[g][k] = default
+    if strict:
+        for k, row in TUNE["auto"][2].items():
+            if out["strict"][k] > out["auto"][k]:
+                raise ValueError(f"“{row[4]}”在被刷时（{out['strict'][k]}）不能比平时（{out['auto'][k]}）还宽松")
+        if out["plan"]["stay"] < out["plan"]["join"]:
+            raise ValueError("“已在用的放宽到”不能小于“差距多少以内可以一起用”，否则节点会来回切换")
+        if out["plan"]["mature"] > out["plan"]["window"]:
+            raise ValueError("“新机器先观察”不能比“参考最近多久的测量”还长")
+    return out
+
+
+# Published at https://www.cloudflare.com/ips-v4. Lets the user turn on Cloudflare's proxy during a flood without
+# every visitor looking like the same few addresses.
+CLOUDFLARE = ("173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+              "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+              "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22")
 # Characters that could end or escape a quoted nginx string never get through.
 SAFE_PATH = re.compile(r"""/[^\s"'\\{};$?#\x00-\x1f\x7f]{0,300}\Z""")
 SAFE_TEXT = re.compile(r"[^\"\\$\x00-\x1f\x7f]{1,500}\Z")
@@ -211,6 +325,8 @@ def clean_options(raw):
     if any(len(v) < 3 for v in o["ua_deny"]):
         raise ValueError("浏览器标识至少 3 个字符，否则容易误拦")
     o["hotlink_allow"] = clean_list(o["hotlink_allow"], clean_domain, 50, "防盗链允许的域名")
+    if o["guard"] not in ("off", "auto", "strict"):
+        raise ValueError("防刷模式不对")
     if o["waf"] not in ("off", "log", "block"):
         raise ValueError("攻击拦截的模式不对")
     o["waf_skip"] = clean_list(o["waf_skip"], clean_path, 50, "不检查的路径")
@@ -270,6 +386,24 @@ map $http_cookie $cdn_login {{ default 0; "~*(logged_in|postpass|comment_author|
 map $upstream_http_vary $cdn_vary {{ default 1; "" 0; "~*^[ ,]*accept-encoding[ ,]*$" 0; }}
 """
 
+LOCAL = ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
+
+
+def http_conf(free=()):
+    """free: addresses that never count as an attacker (our own machines, the administrator, the list on the page)."""
+    rows = "".join(f" {n} 1;" for n in sorted({n for v in free for n in nets(clean_net(v))} - {"127.0.0.1"}))
+    return HTTP_CONF + f"geo $cdn_free {{ default 0; 127.0.0.1 1;{rows} }}\n"
+
+
+# Requests that name none of our sites come from scanners walking through addresses.
+CATCH_ALL = f"""{MARKER}
+server {{
+    listen 443 ssl http2 default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}}
+"""
+
 TLS = """    ssl_session_cache shared:cdn_ssl:10m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
@@ -289,7 +423,42 @@ WAF = (
     ("rce", r"(php|expect|phar)(:|%3a)//|(allow_url_include|auto_prepend_file)|(base64_decode|passthru|shell_exec|phpinfo|system)(\(|%28)"
             r"|(\$|%24)(\{|%7b)jndi|/vendor/phpunit/|invokefunction|(;|%3b|\||%7c|`|%60)(%20|\+)*(wget|curl|bash|nc)(%20|\+)"),
 )
-SCANNERS = "sqlmap|nikto|nmap|masscan|zgrab|nuclei|acunetix|nessus|wpscan|dirbuster|gobuster|dirsearch|hydra"
+WAF_NAMES = {"file": ("探测敏感文件", "/.env、/.git、数据库备份、wp-config 副本等"), "path": ("目录穿越", "用 ../ 读取网站以外的文件"),
+             "sqli": ("SQL 注入", "网址里带数据库查询语句"), "xss": ("脚本注入", "网址里带 <script> 等代码"), "rce": ("远程执行", "想让服务器执行命令，如 jndi、phpinfo")}
+SCANNERS = ("sqlmap", "nikto", "nmap", "masscan", "zgrab", "nuclei", "acunetix", "nessus", "wpscan", "dirbuster", "gobuster", "dirsearch", "hydra")
+
+
+def clean_own(raw):
+    """One rule written on the page: plain text with optional *, never a regular expression."""
+    where, text = raw.get("where"), str(raw.get("text") or "").strip()
+    if where not in ("url", "ua"):
+        raise ValueError("自定义规则要选择检查网址还是浏览器标识")
+    if where == "url":
+        text = quote(text, safe="/%?=&~!@'()*+,;:#[]<>|{}^`")
+    clean_text(text, "自定义规则")
+    if len(text.replace("*", "")) < 3 or text.count("*") > 3:
+        raise ValueError("自定义规则至少 3 个字符，最多用 3 个 *，否则容易误拦")
+    return {"where": where, "text": text, "deny": clean_bool(raw.get("deny") in (True, 1, "1", "true"))}
+
+
+def clean_waf(raw=None, strict=True):
+    """What all sites share: classes switched off, extra rules, names of scanning tools (None: the built-in list)."""
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        off = raw.get("off") or []
+        if not isinstance(off, list) or not set(off) <= set(WAF_NAMES):
+            raise ValueError("攻击类型不存在")
+        own = clean_rows(raw.get("own") or [], clean_own, 50, "自定义规则")
+        scan = raw.get("scan")
+        if scan is not None:
+            scan = clean_list(scan, lambda v: clean_text(v, "扫描工具").lower(), 100, "扫描工具名单")
+            if any(len(v) < 3 for v in scan):
+                raise ValueError("扫描工具的名字至少 3 个字符，否则容易误拦")
+        return {"off": [k for k in WAF_NAMES if k in off], "own": own, "scan": None if scan == list(SCANNERS) else scan}
+    except ValueError:
+        if strict:
+            raise
+        return {"off": [], "own": [], "scan": None}
 
 
 def ident(domain):
@@ -320,6 +489,9 @@ def _http_server(domain, acme_proxy, has_cert):
     return f"""server {{
     listen 80;
     server_name {domain};
+    access_log off;
+    client_header_timeout 15s;
+    keepalive_requests 20;
 {_acme(acme_proxy)}
 {rest}
 }}
@@ -336,7 +508,38 @@ def _tls_head(domain, cert_dir):
 """
 
 
-def _guards(site, uid):
+def challenge_page(token):
+    """Shown once per visitor while a site is under attack. A real browser sets the cookie and comes straight back."""
+    half = len(token) // 2
+    return ("<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content='width=device-width'><title>正在验证浏览器</title>"
+            "<body style='font:16px system-ui;text-align:center;padding:20vh 20px;color:#334155'><p id=m>正在验证浏览器，马上进入网站…</p><noscript>请开启 JavaScript 后刷新</noscript>"
+            f"<script>document.cookie='cdn_ck='+['{token[half:]}','{token[:half]}'].reverse().join('')+';path=/;max-age=86400;secure;samesite=lax';"
+            "if(document.cookie.indexOf('cdn_ck=')<0)document.getElementById('m').textContent='请允许网站使用 Cookie 后刷新';"
+            "else setTimeout(function(){location.reload()},300)</script>")
+
+
+def _guard(uid, allow, level, token, tuned):
+    """-> (http-level text, server-level text, variable that asks for the browser check or None)"""
+    g, out = tuned[level], []
+    out.append(f'map "$cdn_free{allow}" $cdn_gk_{uid} {{ default ""; 00 $binary_remote_addr; }}')
+    out.append(f'map "$cdn_free{allow}$uri" $cdn_gd_{uid} {{ default ""; "~*\\.{STATIC_EXT}$" ""; "~^00" $binary_remote_addr; }}')
+    out.append(f"limit_req_zone $cdn_gd_{uid} zone=cdn_gd_{uid}:2m rate={g['dyn']}r/s;")
+    out.append(f"limit_req_zone $cdn_gk_{uid} zone=cdn_ga_{uid}:2m rate={g['all']}r/s;")
+    out.append(f"limit_conn_zone $cdn_gk_{uid} zone=cdn_gc_{uid}:2m;\nlimit_conn_zone $server_name zone=cdn_gs_{uid}:32k;")
+    server = (f"    limit_req zone=cdn_gd_{uid} burst={g['dyn_burst']} nodelay;\n    limit_req zone=cdn_ga_{uid} burst={g['all_burst']} nodelay;\n"
+              f"    limit_conn cdn_gc_{uid} {g['conn']};\n    limit_conn cdn_gs_{uid} {g['site']};\n    limit_conn_status 429;\n    limit_conn_log_level info;\n")
+    if level != "strict" or not token or not g["check"]:
+        return "\n".join(out), server, None
+    # Only pages are checked. Programs calling an interface cannot run a script, so those paths keep just the limits.
+    out.append(f'map "$http_authorization$http_x_emby_authorization$http_x_emby_token" $cdn_app_{uid} {{ default 1; "" 0; }}')
+    out.append(f'map "$cdn_free{allow}$cdn_app_{uid}:$request_method:$http_upgrade|$cookie_cdn_ck|$uri" $cdn_ck_{uid} {{\n    default 0;\n'
+               f'    "~^000:[A-Z]+:[^|]*\\|{token}\\|" 0;\n    "~*\\.({STATIC_EXT[1:-1]}|txt|xml|json|map|mp4|mp3|pdf|zip)$" 0;\n'
+               '    "~*^000:GET:[^|]*\\|[^|]*\\|/([^/]+/)?(api|wp-json|feed|emby|\\.well-known)(/|$)" 0;\n    "~*^000:GET:websocket\\|" 0;\n    "~^000:(GET|HEAD):" 1;\n}')
+    server += f"    error_page 418 = @cdn_check;\n    if ($cdn_ck_{uid}) {{ return 418; }}\n"
+    return "\n".join(out), server, f"$cdn_ck_{uid}"
+
+
+def _guards(site, uid, level, token, tuned, waf):
     """http-level maps -> $cdn_act_<uid> says why a request is suspicious, $cdn_deny_<uid> whether to refuse it."""
     o, out = site["options"], []
 
@@ -360,22 +563,32 @@ def _guards(site, uid):
         media = add("map", "$uri ", "cdn_media", ["default 0", f'"~*{MEDIA}" 1'])
         reason(add("map", f'"{media}{ref}" ', "cdn_hot", ["default 0", '"11" 1']), "hotlink")
     if o["waf"] != "off":
-        bad = add("map", "$request_uri ", "cdn_uri", ['default ""'] + [f'"~*{p}" {k}' for k, p in WAF])
-        both = add("map", "$http_user_agent ", "cdn_scan", [f"default {bad}", f'"~*({SCANNERS})" scan'])
+        # own rules come first. `mine` is refused on every site, `own` follows the site's setting like the built-in classes
+        own = lambda where: [f'"~*{".*".join(re.escape(p) for p in x["text"].split("*"))}" {"mine" if x["deny"] else "own"}'
+                             for x in sorted(waf["own"], key=lambda x: not x["deny"]) if x["where"] == where]
+        tools = SCANNERS if waf["scan"] is None else waf["scan"]
+        bad = add("map", "$request_uri ", "cdn_uri", ['default ""'] + own("url") + [f'"~*{p}" {k}' for k, p in WAF if k not in waf["off"]])
+        both = add("map", "$http_user_agent ", "cdn_scan", [f"default {bad}"] + own("ua") + ([f'"~*({"|".join(map(re.escape, tools))})" scan'] if tools else []))
         if o["waf_skip"]:
             both = add("map", "$uri ", "cdn_waf", [f"default {both}"] + [f'"~{wildcard(p)}" ""' for p in o["waf_skip"]])
         reason(both, None)
     act = add("map", '"' + ":".join(parts) + '" ', "cdn_act", reasons)
-    deny = add("map", f"{act} ", "cdn_deny", ["default 1", '"" 0'] + (['"~^waf" 0'] if o["waf"] == "log" else []))
-    limits = []
+    deny = add("map", f"{act} ", "cdn_deny", ["default 1", '"" 0'] + (['"~^waf" 0', '"waf-mine" 1'] if o["waf"] == "log" else []))
+    limits, check = [], None
+    if level != "off":
+        text, server, check = _guard(uid, allow, level, token, tuned)
+        out.append(text)
+        limits.append(server)
     for i, r in enumerate(o["limits"]):
         # images, scripts and allow-listed addresses do not count
         key = add("map", f'"{allow}$uri" ', f"cdn_lk{i}", ['default ""', f'"~*^0.*\\.{STATIC_EXT}$" ""', f'"~{wildcard("0" + r["path"])}" $binary_remote_addr'])
         out.append(f"limit_req_zone {key} zone=cdn_l{i}_{uid}:1m rate={r['n']}r/{r['per']};")
         limits.append(f"    limit_req zone=cdn_l{i}_{uid} burst={max(1, r['n'] * (2 if r['per'] == 's' else 1))} nodelay;\n")
     if limits:
-        limits.append("    limit_req_status 429;\n")
-    return "\n".join(out), act, deny, "".join(limits)
+        limits.append("    limit_req_status 429;\n    limit_req_log_level info;\n")
+    if check:  # shown in the log, so that addresses which never pass can be blocked
+        act = add("map", f'"{check}{act}" ', "cdn_why", [f"default {act}", '"1" check'])
+    return "\n".join(out), act, deny, "".join(limits), check
 
 
 def _log_format(uid, act):
@@ -435,7 +648,16 @@ def _headers(o):
         "".join(f'\n        add_header {k} "{v}" always;' for k, v in add.items())
 
 
-def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", now=None):
+# Against connections that are opened and then kept waiting; also gives real visitor addresses behind Cloudflare.
+CONNECTION = """    client_header_timeout 15s;
+    client_body_timeout 30s;
+    send_timeout 60s;
+    reset_timedout_connection on;
+""" + "".join(f"    set_real_ip_from {n};\n" for n in CLOUDFLARE) + "    real_ip_header CF-Connecting-IP;\n"
+
+
+def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", now=None, attack=False, stop="", secret="", tuned=None, waf=None):
+    """attack: tighten this site for now; stop: serve nothing but a short notice, to keep the machine's traffic allowance."""
     site = clean_site(raw)
     domain, scheme, o = site["domain"], site["origin_scheme"], site["options"]
     uid = ident(domain)
@@ -452,11 +674,26 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
             f" server {x['host']}:{x['port']} max_fails=2 fail_timeout=15s" + (" backup;" if x["backup"] else f" weight={x['weight']};") for x in o["origins"])
         if o["sticky"]:
             servers = "ip_hash; " + servers
-    maps, act, deny, limits = _guards(site, uid)
-    out.append(f"upstream {name} {{ {servers} keepalive 16; }}\n")
+    level = "strict" if attack and o["guard"] == "auto" else o["guard"]
+    day = int((time.time() if now is None else now) // 86400)
+    token = hashlib.sha256(f"{secret}|{domain}|{day}".encode()).hexdigest()[:32] if secret else ""
+    if stop:
+        out.append(_log_format(uid, "stop") + "\n")
+        out.append(_tls_head(domain, cert_dir) + CONNECTION + f"""    access_log /var/log/nginx/cdn-stats.log cdn_log_{uid};
+    location / {{
+        default_type text/html;
+        charset utf-8;
+        add_header Retry-After 3600 always;
+        add_header Cache-Control no-store always;
+        return 503 "{stop}";
+    }}
+}}
+""")
+        return "\n".join(out)
+    maps, act, deny, limits, check = _guards(site, uid, level, token, tuned or tune(), waf or clean_waf())
+    out.append(f"upstream {name} {{ {servers} keepalive 32; keepalive_timeout 300s; }}\n")
     out.append(maps + "\n" + _log_format(uid, act) + "\n")
-    out.append(_tls_head(domain, cert_dir) + f"""    client_max_body_size {site['max_upload_mb']}m;
-    access_log /var/log/nginx/access.log combined;
+    out.append(_tls_head(domain, cert_dir) + CONNECTION + f"""    client_max_body_size {site['max_upload_mb']}m;
     access_log /var/log/nginx/cdn-stats.log cdn_log_{uid};
     gzip on;
     gzip_vary on;
@@ -465,6 +702,15 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
     gzip_types text/css text/plain text/javascript application/javascript application/json application/manifest+json image/svg+xml;
     if ({deny}) {{ return 403; }}
 {limits}""")
+    if check:
+        out.append(f"""    location @cdn_check {{
+        default_type text/html;
+        charset utf-8;
+        add_header Retry-After 30 always;
+        add_header Cache-Control no-store always;
+        return 503 "{challenge_page(token)}";
+    }}
+""")
 
     def cached(match, valid, page=False):
         if dev:

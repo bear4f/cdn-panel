@@ -10,6 +10,7 @@ export DEBIAN_FRONTEND=noninteractive
 need=()
 for p in nginx certbot python3 openssl curl; do command -v "$p" >/dev/null || need+=("$p"); done
 command -v ping >/dev/null || need+=(iputils-ping)
+command -v nft >/dev/null || need+=(nftables)
 if [ ${#need[@]} -gt 0 ]; then
   if ! command -v nginx >/dev/null && ss -ltnH '( sport = :80 or sport = :443 )' | grep -q .; then
     echo "80 或 443 端口已被其他程序占用，已停止，没有做任何改动"; exit 1

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Node agent: pulls the desired configuration from the panel, applies it to
 nginx (with rollback), and reports health and traffic. Runs as root."""
+import ast
 import glob
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -30,6 +32,13 @@ HTTP_CONF = ROOT + "/etc/nginx/conf.d/cdn-http.conf"
 LOG = ROOT + "/var/log/nginx/cdn-stats.log"
 LIVE = ROOT + "/etc/letsencrypt/live"
 CACHE = ROOT + "/var/cache/nginx/cdn"
+NGINX_CONF = ROOT + "/etc/nginx/nginx.conf"
+CATCH_ALL = SITES + "/cdn-0-catch-all.conf"
+NODE = ROOT + "/opt/cdn-node"
+UPDATE = ROOT + "/var/lib/cdn-node/update"
+PROGRAM = ("cdn_agent.py", "cdn_common.py")
+PROVE = 90  # seconds a new version has to start and reach the panel
+MAX_LOG = 200 << 20  # a flood must not fill the disk: once read, a log this large is emptied
 MAX_ROWS = 2000  # request details sent per sync; totals are always complete
 MAX_ROW_BYTES = 3 << 20
 INTERVAL = 20
@@ -66,7 +75,7 @@ def write(path, text, mode=0o644):
 
 
 # ---------- traffic ----------
-def collect_log(state):
+def collect_log(state, seen=None):
     try:
         st = os.stat(LOG)
     except FileNotFoundError:
@@ -77,13 +86,16 @@ def collect_log(state):
         old = LOG + ".1"
         try:
             if os.stat(old).st_ino == state["inode"]:
-                read_log(old, state)
+                read_log(old, state, seen)
         except FileNotFoundError:
             pass
         state.update(inode=st.st_ino, offset=0)
     if st.st_size < state["offset"]:
         state["offset"] = 0
-    read_log(LOG, state)
+    read_log(LOG, state, seen)
+    if state["offset"] > MAX_LOG:
+        os.truncate(LOG, 0)  # nginx appends, so it simply carries on at the start
+        state["offset"] = 0
 
 
 SECRET = re.compile(r"tok|key|pass|pwd|secret|auth|sig|sess|code|jwt|credential", re.I)
@@ -101,7 +113,7 @@ def request_row(r):
     """-> what the panel stores for one request"""
     act, up = r["x"], r["o"].strip("-, ")
     status = int(r["s"])
-    refused = not up and (status == 403 and (act or not r["c"].strip("-")))
+    refused = not up and (status == 403 and (act or not r["c"].strip("-")) or status == 503 and act in ("check", "stop"))
     if status == 429 and not up:
         act, refused = "rate", True
     elif refused and not act:
@@ -111,7 +123,7 @@ def request_row(r):
             r["c"].strip("-"), split_uri(r["r"])[0][:300], r["a"][:300], act, int(bool(refused)), r["p"]]
 
 
-def read_log(path, state):
+def read_log(path, state, seen=None):
     pending, rows = state.setdefault("pending", {}), state.setdefault("rows", [])
     with open(path, "rb") as f:
         f.seek(state["offset"])
@@ -125,6 +137,8 @@ def read_log(path, state):
                     if r["i"] == "127.0.0.1":
                         continue  # our own cache warming
                     ts, domain, status, size, cache = r["t"], r["h"], r["s"], r["b"], r["c"]
+                    if seen:
+                        seen(float(ts), domain, r["i"], int(status), int(size), r["x"], bool(r["o"].strip("-, ")))
                     if len(rows) < MAX_ROWS:
                         rows.append(request_row(r))
                     else:
@@ -200,12 +214,16 @@ def probe(site):
 def probe_one(site, host, port):
     start = time.monotonic()
     try:
-        if site["origin_scheme"] == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=8,
-                                               context=ssl._create_unverified_context())
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=8)
-        conn.request("GET", "/", headers={"Host": site["options"]["host_header"] or site["domain"], "X-Forwarded-Proto": "https",
+        name = site["options"]["host_header"] or site["domain"]
+        conn = http.client.HTTPConnection(host, port, timeout=8)
+        if site["origin_scheme"] == "https":  # many servers refuse a connection that does not name the site
+            plain = socket.create_connection((host, port), 8)
+            try:
+                conn.sock = ssl._create_unverified_context().wrap_socket(plain, server_hostname=name)
+            except BaseException:
+                plain.close()
+                raise
+        conn.request("GET", "/", headers={"Host": name, "X-Forwarded-Proto": "https",
                                           "User-Agent": "cdn-health-check"})
         code = conn.getresponse().status
         conn.close()
@@ -240,6 +258,224 @@ class Health(threading.Thread):
                 time.sleep(1)
                 if {s["domain"] for s in self.sites} != {s["domain"] for s in sites}:
                     break
+
+
+# ---------- floods ----------
+STOP_TEXT = ("<!doctype html><html lang=zh><meta charset=utf-8><meta name=viewport content='width=device-width'><title>暂停访问</title>"
+             "<body style='font:16px system-ui;text-align:center;padding:20vh 20px;color:#334155'>网站访问量异常，已暂时停止服务，请稍后再来。")
+OVERHEAD = 700                    # headers and encryption of one answer, not part of the logged size
+
+
+def bj_day(ts):
+    return time.strftime("%Y-%m-%d", time.gmtime(ts + 28800))
+
+
+class Guard:
+    """Watches the request log. Blocks single addresses in the firewall, tightens a site while it is being flooded,
+    and stops serving when the day's traffic budget is gone. All of it also works while the panel is unreachable."""
+    KEEP = 6  # minutes
+
+    def __init__(self, state):
+        self.s = state.setdefault("guard", {})
+        for k, v in (("days", {}), ("bans", {}), ("new", {}), ("usual", {}), ("attack", {}), ("conf", {})):
+            self.s.setdefault(k, v)
+        self.minutes, self.shown, self.fault, self.judged = {}, None, "", 0
+
+    @property
+    def tuned(self):
+        """The numbers set on the panel's page, checked again here."""
+        return c.tune(self.s["conf"].get("tune"), strict=False)
+
+    # -- what the log says
+    def seen(self, ts, domain, ip, status, size, act, up):
+        now, m = time.time(), int(ts // 60)
+        day = bj_day(ts)
+        self.s["days"][day] = self.s["days"].get(day, 0) + size + OVERHEAD
+        if m <= now // 60 - self.KEEP or m > now // 60 + 1:
+            return
+        sites, ips = self.minutes.setdefault(m, ({}, {}))
+        refused = not up and (status in (403, 429) or act in ("check", "stop"))
+        row = sites.setdefault(domain, [0, 0, 0, 0])
+        for i, v in enumerate((1, refused, status >= 500 and up, size + OVERHEAD)):
+            row[i] += v
+        who = ips.get(ip)
+        if who is None:
+            if len(ips) >= 10000:
+                return
+            who = ips[ip] = [0, 0, 0, 0, 0, domain]
+        for i, v in enumerate((status == 429 and not up, act in ("waf-file", "waf-path", "waf-rce", "waf-scan", "waf-mine"),
+                               status == 404, act in ("check", "stop"), size + OVERHEAD)):
+            who[i] += v
+
+    # -- what follows from it
+    def judge(self, now=None):
+        now = now or time.time()
+        m = int(now // 60)
+        for old in [k for k in self.minutes if k <= m - self.KEEP]:
+            del self.minutes[old]
+        for day in sorted(self.s["days"])[:-3]:
+            del self.s["days"][day]
+        conf = self.s["conf"]
+        if conf.get("ban", True):
+            self._judge_ips(now, m, conf)
+        self._judge_sites(now, m, conf)
+        self.s["bans"] = {ip: b for ip, b in self.s["bans"].items() if b["until"] > now}
+
+    def _judge_ips(self, now, m, conf):
+        total, free = {}, None
+        for k, (_, ips) in self.minutes.items():
+            for ip, row in ips.items():
+                t = total.setdefault(ip, [0, 0, 0, 0, 0, row[5]])
+                fresh = k >= m - 1
+                for i, v in enumerate((row[0] * fresh, row[1], row[2], row[3] * fresh, row[4])):
+                    t[i] += v
+        t = self.tuned["ban"]
+        most = t["down_gb"] and max(t["down_gb"] << 30, conf.get("day", 0) // 6)  # by default above what one 4K film needs in these minutes
+        limits = (("请求太快", t["fast"], t["fast_min"]), ("扫描漏洞", t["scans"], t["scans_min"]), ("大量试探不存在的网址", t["missing"], t["missing_min"]),
+                  ("一直不通过浏览器验证", t["checks"], t["checks_min"]), ("短时间下载过多", most, t["down_min"]))
+        for ip, (*seen, domain) in total.items():
+            why, first = next(((name, minutes * 60) for n, (name, limit, minutes) in zip(seen, limits) if limit and n >= limit), (None, 0))
+            if not why or ip in self.s["bans"]:
+                continue
+            free = self._free() if free is None else free
+            try:
+                addr = ipaddress.IPv4Address(ip)
+            except ValueError:
+                continue
+            if any(addr in n for n in free):
+                continue
+            again = conf.get("again", {}).get(ip, 0)  # how often it was blocked during the last day
+            self.s["bans"][ip] = self.s["new"][ip] = {"until": int(now + min(t["max_h"] * 3600, first * t["grow"] ** min(again, 9))), "why": why, "domain": domain, "ts": int(now)}
+            log("blocked", ip, why)
+            for _, ips in self.minutes.values():  # judged once; after an early release it starts from zero
+                ips.pop(ip, None)
+
+    def _free(self):
+        out = []
+        for v in (*self.s["conf"].get("free", []), *c.CLOUDFLARE, *c.LOCAL):
+            try:
+                out += [ipaddress.IPv4Network(n) for n in c.nets(v)]
+            except ValueError:
+                pass
+        return out
+
+    def _judge_sites(self, now, m, conf):
+        usual, attack, t = self.s["usual"], self.s["attack"], self.tuned["flood"]
+        most = t["gb"] and max(t["gb"] << 30, conf.get("day", 0) // 4)
+        last, new = self.minutes.get(m - 1, ({}, {}))[0], self.minutes.get(m, ({}, {}))[0]
+        for d in set(last) | set(new) | set(attack):
+            rows = [x.get(d, [0, 0, 0, 0]) for x in (last, new)]
+            req, refused, broken = (max(r[i] for r in rows) for i in range(3))
+            size = sum(ms[0].get(d, [0] * 4)[3] for ms in self.minutes.values())
+            limit = max(t["req"], t["times"] * usual.get(d, 0))
+            why = ("每分钟 %d 次请求" % req if req >= limit else "每分钟拒绝 %d 次请求" % refused if t["refused"] and refused >= t["refused"] else
+                   "源站被压垮" if t["broken"] and broken >= t["broken"] and req >= 1000 else
+                   "几分钟内用掉 %d GB 流量" % (size >> 30) if most and size >= most else "")
+            if why:
+                old = attack.get(d)
+                attack[d] = {"since": old["since"] if old else int(now), "last": int(now), "why": old["why"] if old else why}
+                if not old:
+                    log("under attack", d, why)
+            elif d in attack:
+                if req >= limit / 2 or t["refused"] and refused >= t["refused"] / 2:
+                    attack[d]["last"] = int(now)
+                elif now - attack[d]["last"] > t["calm"] * 60:
+                    del attack[d]
+        if self.judged != m:  # once a minute: remember what is normal, slowly
+            self.judged = m
+            for d in set(usual) | set(last):
+                if d not in attack:
+                    usual[d] = round(usual.get(d, 0) * .98 + last.get(d, [0])[0] * .02, 2)
+
+    def stop(self, now=None):
+        """-> '' or why nothing is served"""
+        conf, day = self.s["conf"], bj_day(now or time.time())
+        if conf.get("month"):
+            return "month"
+        used = self.s["days"].get(day, 0)
+        return "day" if conf.get("day") and conf.get("pass") != day and used >= conf["day"] else ""
+
+    # -- the panel's side
+    def report(self):
+        day = bj_day(time.time())
+        return {"new": self.s["new"], "stats": {"today": self.s["days"].get(day, 0), "stop": self.stop(), "attack": self.s["attack"], "blocked": len(self.s["bans"]), "fault": self.fault}}
+
+    def accept(self, conf, sent):
+        """The panel's list is the complete one: it holds what other machines found, minus what was released on the page."""
+        now, old = int(time.time()), self.s["bans"]
+        self.s["conf"] = {k: conf.get(k) for k in ("on", "ban", "day", "month", "pass", "free", "again", "secret", "tune", "waf") if conf.get(k) is not None}
+        self.s["new"] = {ip: b for ip, b in self.s["new"].items() if ip not in sent}
+        bans = {}
+        for ip, left in conf.get("bans", {}).items():
+            until = now + int(left)  # time left instead of a moment, because clocks differ; small shifts are not a change
+            if int(left) > 0:
+                bans[ip] = old[ip] if ip in old and abs(old[ip]["until"] - until) < 60 else {"until": until, "why": "", "domain": "", "ts": now}
+        self.s["bans"] = {**bans, **self.s["new"]}
+
+    # -- firewall
+    def firewall(self):
+        """A table of our own; nobody else's rules are touched. Entries expire by themselves if this program ever stops."""
+        now, free = time.time(), sorted({n for v in self.s["conf"].get("free", []) for n in c.nets(v)} | set(c.CLOUDFLARE + c.LOCAL))
+        bans = {ip: b["until"] for ip, b in self.s["bans"].items() if b["until"] > now}
+        want, t = (sorted(bans.items()), free, self.tuned["fw"]), self.tuned["fw"]
+        if want == self.shown and run(["nft", "list", "chain", "inet", "cdn_guard", "web"], 10)[0] == 0:
+            return
+        if not shutil.which("nft"):
+            self.fault = "这台机器没有安装 nftables，不能封禁 IP"
+            return
+        rows = ", ".join(f"{ip} timeout {max(1, int(t - now))}s" for ip, t in bans.items())
+        text = f"""table inet cdn_guard {{}}
+delete table inet cdn_guard
+table inet cdn_guard {{
+  set free {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {", ".join(free)} }} }}
+  set ban {{ type ipv4_addr; flags timeout; {"elements = { " + rows + " }" if rows else ""} }}
+  set opening {{ type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }}
+  chain web {{
+    ip saddr @free accept
+    ip saddr @ban drop
+    tcp flags & (syn | ack) == syn update @opening {{ ip saddr limit rate over {t['rate']}/second burst {t['burst']} packets }} drop
+  }}
+  chain input {{
+    type filter hook input priority -150; policy accept;
+    tcp dport {{ 80, 443 }} jump web
+  }}
+}}
+"""
+        try:
+            p = subprocess.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=20)
+            self.fault = "防火墙没有接受规则：" + p.stderr.strip()[:120] if p.returncode else ""
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.fault = f"防火墙没有接受规则：{exc}"[:150]
+        self.shown = None if self.fault else want
+
+
+def tune_nginx():
+    """The stock limit of 768 connections is used up by a single small flood. Only the untouched stock line is changed."""
+    text = read(NGINX_CONF)
+    if not text or "worker_rlimit_nofile" in text or not re.search(r"^\s*worker_connections 768;$", text, re.M):
+        return
+    new = re.sub(r"^(\s*)worker_connections 768;$", r"\1worker_connections 8192; # cdn-node: was 768", text, count=1, flags=re.M)
+    new = re.sub(r"^events\s*\{", "worker_rlimit_nofile 20000; # cdn-node\nevents {", new, count=1, flags=re.M)
+    if "worker_rlimit_nofile" not in new:
+        return
+    write(NGINX_CONF, new)
+    if run(["nginx", "-t"])[0] or run(["systemctl", "reload", "nginx"])[0]:
+        write(NGINX_CONF, text)
+        log("nginx kept its own connection limit")
+
+
+def catch_all_possible():
+    """Refuse visitors who name no site of ours, unless something else on this machine answers on 443."""
+    version = re.search(r"nginx/(\d+)\.(\d+)\.(\d+)", run(["nginx", "-v"])[1])
+    if not version or tuple(map(int, version.groups())) < (1, 19, 4):
+        return False
+    code, text = run(["nginx", "-T"])
+    if code:
+        return False
+    for part in re.split(r"^# configuration file ", text, flags=re.M)[1:]:
+        if c.MARKER not in part and re.search(r"^\s*listen\s+(\S+:)?443\b", part, re.M):
+            return False
+    return True
 
 
 # ---------- line quality ----------
@@ -448,13 +684,21 @@ class Issuer:
 
 
 # ---------- nginx ----------
-def desired_files(resp):
-    acme = resp.get("acme_proxy")
-    files = {HTTP_CONF: c.HTTP_CONF}
+def desired_files(resp, guard=None, catch_all=False):
+    acme, conf = resp.get("acme_proxy"), guard.s["conf"] if guard else {}
+    files = {HTTP_CONF: c.http_conf(conf.get("free", []))}
+    on, stop, some = conf.get("on", True), guard.stop() if guard else "", False
+    tuned, waf = c.tune(conf.get("tune"), strict=False), c.clean_waf(conf.get("waf"), strict=False)
     for raw in resp["sites"]:
         site = c.clean_site(raw)
+        if not on:
+            site["options"]["guard"] = "off"
         has = cert_info(site["domain"]) is not None
-        files[f"{SITES}/cdn-{site['domain']}.conf"] = c.render_site(site, has, acme)
+        some |= has
+        files[f"{SITES}/cdn-{site['domain']}.conf"] = c.render_site(site, has, acme, attack=bool(guard and site["domain"] in guard.s["attack"]),
+                                                                  stop=STOP_TEXT if stop else "", secret=conf.get("secret", ""), tuned=tuned, waf=waf)
+    if catch_all and some:
+        files[CATCH_ALL] = c.CATCH_ALL
     return files
 
 
@@ -522,6 +766,78 @@ def post(url, body, token=None):
         return json.loads(r.read(8 << 20))
 
 
+# ---------- updating itself ----------
+def read_json(path):
+    try:
+        return json.loads(read(path) or "{}")
+    except (OSError, ValueError):
+        return {}
+
+
+def told(plan, state, message=""):
+    write(f"{UPDATE}/status.json", json.dumps({"id": plan["id"], "state": state, "message": message[:200]}), 0o600)
+
+
+def start_update(url, plan, error):
+    """Fetch the new version and hand over to a separate unit, because this process is about to be restarted."""
+    log("updating to", plan["build"])
+    try:
+        told(plan, "applying", "正在下载")
+        for d in ("new", "old"):
+            shutil.rmtree(f"{UPDATE}/{d}", ignore_errors=True)
+        for name in PROGRAM:
+            with OPENER.open(urllib.request.Request(f"{url}/{name}", headers={"User-Agent": "cdn-node"}), timeout=30) as r:
+                data = r.read(4 << 20)
+            if hashlib.sha256(data).hexdigest() != plan["files"][name]:
+                raise ValueError("下载的程序和面板上的不一致")
+            ast.parse(data)
+            write(f"{UPDATE}/new/{name}", data.decode(), 0o600)
+            write(f"{UPDATE}/old/{name}", read(f"{NODE}/{name}"), 0o600)
+        write(f"{UPDATE}/plan.json", json.dumps({"id": plan["id"], "build": plan["build"], "error": error}), 0o600)
+        told(plan, "applying", "正在重启节点程序")
+        # the version that works now does the swap, so a broken new one can always be taken back
+        code, out = run(["systemd-run", "--collect", "--unit=cdn-node-update", "/usr/bin/python3", "-B", f"{UPDATE}/old/cdn_agent.py", "swap"])
+        if code:
+            raise ValueError("更新没有启动：" + out)
+    except (OSError, ValueError, SyntaxError, KeyError, TypeError) as exc:
+        log("update failed:", exc)
+        told(plan, "failed", f"{exc}，节点程序没有改动")
+
+
+def prove(plan, error):
+    """The new version has reached the panel and applied the configuration."""
+    write(f"{UPDATE}/proof.json", json.dumps({"id": plan["id"], "error": error}), 0o600)
+
+
+def swap():
+    plan, why = read_json(f"{UPDATE}/plan.json"), ""
+
+    def put(which):
+        for name in PROGRAM:
+            write(f"{NODE}/{name}", read(f"{UPDATE}/{which}/{name}"))
+        return run(["systemctl", "restart", "cdn-node"])
+    code, out = put("new")
+    end = time.monotonic() + PROVE
+    while not code:
+        proof = read_json(f"{UPDATE}/proof.json")
+        if proof.get("id") == plan["id"]:
+            why = "" if proof["error"] in (None, plan["error"]) else "新版不能更新 Nginx 配置：" + proof["error"]
+            break
+        if run(["systemctl", "show", "-p", "NRestarts", "--value", "cdn-node"])[1] not in ("", "0"):
+            why = "新版没有正常启动"
+        elif time.monotonic() > end:
+            why = "新版启动后没能和面板同步"
+        if why:
+            break
+        time.sleep(2)
+    if code:
+        why = "节点程序没有重启成功：" + out
+    if why:
+        put("old")
+    os.remove(f"{UPDATE}/plan.json")
+    told(plan, "failed" if why else "done", why and why[:160] + "。已恢复旧版")
+
+
 class Agent:
     def __init__(self):
         self.cfg = json.loads(read(CONFIG))
@@ -530,12 +846,17 @@ class Agent:
         self.quality = Quality()
         self.health, self.issuer, self.jobs = Health(self.quality.add), Issuer(), Jobs()
         self.domains, self.applied, self.error, self.upload = [], None, None, []
-        self.reload_due = False
+        self.reload_due, self.guard, self.catch_all = False, Guard(self.state), None
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.build = hashlib.sha256("".join(read(f"{here}/{f}") for f in PROGRAM).encode()).hexdigest()[:12]
 
     def sync(self):
         s = self.state
-        collect_log(s)
-        stats = system_stats(s)
+        collect_log(s, self.guard.seen)
+        self.guard.judge()
+        self.guard.firewall()  # before talking to the panel, which may be slow or down
+        report = self.guard.report()
+        stats = {**system_stats(s), "build": self.build, "version": c.VERSION, "guard": report["stats"]}
         self.quality.take(s)
         # a flood of very long requests must never make the report too large for the panel to accept
         while len(json.dumps(s.get("rows", []))) > MAX_ROW_BYTES:
@@ -549,19 +870,29 @@ class Agent:
         with self.jobs.lock:
             done = dict(self.jobs.results)
         body = {"jobs": done, "stats": stats, "applied": self.applied, "error": self.error, "batch": s.get("batch"),
-                "health": self.health.result, "certs": certs, "cert_errors": self.issuer.errors}
+                "health": self.health.result, "certs": certs, "cert_errors": self.issuer.errors, "bans": report["new"],
+                "update": read_json(f"{UPDATE}/status.json")}
         if self.upload:
             body["cert_files"] = {d: {"fullchain": read(f"{CERTS}/{d}/fullchain.pem"),
                                       "privkey": read(f"{CERTS}/{d}/privkey.pem")} for d in self.upload if d in certs}
         resp = post(self.url + "/api/node/sync", body, self.cfg["token"])
         s["batch"] = None
+        if "guard" in resp:
+            self.guard.accept(resp.pop("guard"), report["new"])
+            self.guard.firewall()
         with self.jobs.lock:
             for k in done:
                 self.jobs.results.pop(k, None)
         self.upload = resp.get("want_certs", [])
-        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "jobs")}
+        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "jobs", "update")}
         write(STATE, json.dumps(s), 0o600)
         again = self.apply(resp) or bool(self.upload)
+        plan, new = read_json(f"{UPDATE}/plan.json"), resp.get("update")
+        if plan and plan["build"] == self.build:
+            prove(plan, self.error)
+        elif new and new["id"] != body["update"].get("id"):
+            start_update(self.url, new, self.error)
+            again = True
         return self.jobs.add(resp.get("jobs", [])) or again
 
     def apply(self, resp):
@@ -579,7 +910,12 @@ class Agent:
                 changed |= store_cert(d, pair["fullchain"], pair["privkey"])
         before = (self.applied, self.error)
         self.reload_due = changed  # stays set until nginx has really reloaded
-        self.error = apply_nginx(desired_files(resp), changed)
+        if self.catch_all is None:
+            self.catch_all = catch_all_possible()
+        self.error = apply_nginx(desired_files(resp, self.guard, self.catch_all), changed)
+        if self.error and self.catch_all:  # an extra; it must never keep the websites from being updated
+            self.catch_all = False
+            self.error = apply_nginx(desired_files(resp, self.guard), changed)
         if not self.error:
             self.applied, self.reload_due = resp["version"], False
         self.health.sites = sites
@@ -595,7 +931,26 @@ class Agent:
         except (OSError, ValueError, KeyError) as exc:
             log("offline apply failed:", exc)
 
+    def watch(self):
+        """Between two reports: react to a flood within seconds."""
+        g = self.guard.s
+        bans, mode = set(g["bans"]), (set(g["attack"]), self.guard.stop())
+        collect_log(self.state, self.guard.seen)
+        self.guard.judge()
+        if set(g["bans"]) != bans:
+            self.guard.firewall()
+        if (set(g["attack"]), self.guard.stop()) != mode:
+            self.offline()
+
+    def rest(self, seconds):
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            time.sleep(min(5, left))
+            if left > 5:
+                self.watch()
+
     def loop(self):
+        tune_nginx()
         self.health.start()
         self.quality.start()
         self.jobs.start()
@@ -606,7 +961,7 @@ class Agent:
             except (OSError, urllib.error.URLError, ValueError, KeyError) as exc:
                 log("sync failed:", exc)
                 self.offline()
-            time.sleep(1 if again else INTERVAL)
+            self.rest(1 if again else INTERVAL)
 
 
 def join(url, code):
@@ -630,5 +985,7 @@ if __name__ == "__main__":
     os.umask(0o022)
     if len(sys.argv) == 4 and sys.argv[1] == "join":
         join(sys.argv[2], sys.argv[3])
+    elif sys.argv[1:] == ["swap"]:
+        swap()
     else:
         Agent().loop()

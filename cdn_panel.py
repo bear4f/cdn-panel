@@ -4,6 +4,7 @@ import calendar
 import getpass
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -13,6 +14,8 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +30,9 @@ DB = os.environ.get("CDN_DB", "/var/lib/cdn-panel/panel.db")
 LISTEN = os.environ.get("CDN_LISTEN", "127.0.0.1:9400")
 PUBLIC_URL = os.environ.get("CDN_URL", "").rstrip("/")
 DEV = os.environ.get("CDN_DEV") == "1"
+UPDATES = os.environ.get("CDN_UPDATES", "/var/lib/cdn-panel-update")  # written by root only: what the update unit is doing
+REPO, BRANCH = os.environ.get("CDN_REPO") or "bear4f/cdn-panel", os.environ.get("CDN_BRANCH") or "main"
+STARTED = int(time.time())
 OFFLINE_AFTER = 90
 SESSION_DAYS = 7
 LOCK = threading.RLock()
@@ -37,7 +43,9 @@ OPTION_NAMES = {
     "ip_allow": "IP 白名单", "ip_deny": "IP 黑名单", "ua_deny": "浏览器标识黑名单", "hotlink": "防盗链", "hotlink_allow": "防盗链",
     "hotlink_empty": "防盗链", "waf": "攻击拦截", "waf_skip": "攻击拦截", "limits": "限速", "rules": "页面规则", "res_headers": "响应头",
     "req_headers": "请求头", "sec_headers": "安全响应头", "hide_origin": "隐藏源站信息", "host_header": "回源域名", "origin_verify": "源站证书校验",
-    "origins": "其他源站", "sticky": "固定源站"}
+    "origins": "其他源站", "sticky": "固定源站", "guard": "防刷模式"}
+# day_gb: what one machine may send out per day, None = worked out from its monthly allowance; month: stop before the allowance is gone
+GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
 KEEP_LOGS, MAX_LOGS = 7 * 86400, 500_000
 BOT = re.compile(r"bot|spider|crawl|slurp|curl|wget|python|go-http|java/|okhttp|scan|httpclient|headless|axios|node-fetch|php|ruby|jetpack|wordpress|monitor|check|probe|feed|"
                  r"^-?$|^mozilla/5\.0$", re.I)
@@ -61,6 +69,9 @@ CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REA
   status INT, bytes INT, ms INT, cache TEXT, ref TEXT, ua TEXT, act TEXT, blocked INT, proto TEXT, bot INT, page INT);
 CREATE INDEX IF NOT EXISTS requests_by_site ON requests(domain, ts);
 CREATE INDEX IF NOT EXISTS requests_by_time ON requests(ts);
+CREATE TABLE IF NOT EXISTS bans(id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT, ts INT, until INT, why TEXT, domain TEXT, node INT);
+CREATE INDEX IF NOT EXISTS bans_by_ip ON bans(ip, ts);
+CREATE INDEX IF NOT EXISTS bans_by_until ON bans(until);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INT, actor TEXT, text TEXT);
 """
 
@@ -97,6 +108,8 @@ class Store:
             self.db.execute("ALTER TABLE nodes ADD COLUMN cut TEXT")
         if not any(r["name"] == "over" for r in self.db.execute("PRAGMA table_info(nodes)")):
             self.db.execute("ALTER TABLE nodes ADD COLUMN over TEXT")
+        if not any(r["name"] == "upd" for r in self.db.execute("PRAGMA table_info(nodes)")):
+            self.db.execute("ALTER TABLE nodes ADD COLUMN upd TEXT")
         if not any(r["name"] == "options" for r in self.db.execute("PRAGMA table_info(sites)")):
             self.db.execute("ALTER TABLE sites ADD COLUMN options TEXT")
 
@@ -184,7 +197,7 @@ class Limiter:
 class Dns(threading.Thread):
     def __init__(self, store):
         super().__init__(daemon=True)
-        self.store, self.result, self.wake = store, {}, threading.Event()
+        self.store, self.result, self.extra, self.wake = store, {}, {}, threading.Event()
 
     def lookup(self, domain):
         try:
@@ -197,6 +210,8 @@ class Dns(threading.Thread):
             try:
                 domains = [s["domain"] for s in self.store.all("SELECT domain FROM sites")]
                 self.result = {d: self.lookup(d) for d in domains}
+                hosts = {urlsplit(PUBLIC_URL).hostname} | {h for s in self.store.sites() for h in [s["origin_host"], *(o["host"] for o in s["options"]["origins"])]}
+                self.extra = {h: self.lookup(h) for h in hosts if h}
                 cutoff = now() - 100 * 86400
                 self.store.run("DELETE FROM traffic WHERE ts<?", cutoff)
                 self.store.run("DELETE FROM net WHERE ts<?", cutoff)
@@ -205,6 +220,7 @@ class Dns(threading.Thread):
                 self.store.run("DELETE FROM requests WHERE id<=(SELECT max(id) FROM requests)-?", MAX_LOGS)
                 self.store.run("DELETE FROM jobs WHERE ts<?", now() - 30 * 86400)
                 self.store.run("DELETE FROM sessions WHERE expires<?", now())
+                self.store.run("DELETE FROM bans WHERE until<?", now() - 30 * 86400)
                 self.store.run("DELETE FROM events WHERE ts<?", now() - 365 * 86400)
             except (sqlite3.Error, UnicodeError) as exc:
                 print("dns watcher:", exc, flush=True)
@@ -328,10 +344,115 @@ def clean_cut(raw):
     return f"{c.clean_int(n, 1, 100 if unit == '%' else 10**6, '切走流量')}{unit}"
 
 
+# ---------- updates ----------
+def node_files():
+    files = {}
+    for name in ("cdn_agent.py", "cdn_common.py"):
+        with open(os.path.join(HERE, name), "rb") as f:
+            files[name] = f.read()
+    return files
+
+
+def node_build():
+    """What a node with the current program reports about itself."""
+    return hashlib.sha256(b"".join(node_files().values())).hexdigest()[:12]
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read(4096).strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def numbers(version):
+    return [int(x) for x in re.findall(r"\d+", version)[:3]]
+
+
+class Updater:
+    """This process may not touch its own program. It leaves an empty request file; a root unit
+    that can do nothing but the official update picks it up and reports in UPDATES."""
+    CHECK = 1800
+
+    def __init__(self, store):
+        self.s, self.latest, self.lock = store, {"at": 0}, threading.Lock()
+        self.request = os.path.join(os.path.dirname(store.path) or ".", "update-request")
+
+    def fetch(self, url, accept="*/*"):
+        req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "cdn-panel"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.read(300).decode("utf-8", "replace").strip()
+
+    def check(self, again=False):
+        """The newest version on GitHub, asked for at most every half hour."""
+        with self.lock:
+            if now() - self.latest["at"] > (60 if again or self.latest.get("error") else self.CHECK):
+                try:
+                    sha1 = self.fetch(f"https://api.github.com/repos/{REPO}/commits/{BRANCH}", "application/vnd.github.sha")
+                    version = self.fetch(f"https://raw.githubusercontent.com/{REPO}/{sha1}/VERSION") if re.fullmatch(r"[0-9a-f]{40}", sha1) else ""
+                    if not re.fullmatch(r"\d+(\.\d+){1,2}", version):
+                        raise ValueError("GitHub 返回的内容不对")
+                    self.latest = {"at": now(), "commit": sha1, "version": version}
+                except urllib.error.HTTPError as exc:
+                    why = f"看不到 GitHub 仓库 {REPO}，它可能还是私有的" if exc.code == 404 else "GitHub 限制了查询次数，请稍后再试" if exc.code in (403, 429) else f"GitHub 返回 {exc.code}"
+                    self.latest = {"at": now(), "error": why}
+                except (OSError, ValueError) as exc:
+                    self.latest = {"at": now(), "error": str(exc) if re.search("[一-龥]", str(exc)) else "这台服务器现在连不上 GitHub"}
+            return self.latest
+
+    def status(self):
+        """-> state ('', 'wait', 'applying', 'done', 'failed'), message"""
+        try:
+            asked = os.stat(self.request).st_mtime
+        except OSError:
+            asked = 0
+        if asked:
+            if now() - asked < 120:
+                return "wait", "等待服务器开始更新"
+            try:
+                os.remove(self.request)  # must not start by itself much later
+            except OSError:
+                return "wait", "等待服务器开始更新"
+            return "failed", "服务器没有开始更新，请用 SSH 登录后运行 cdn-panel update"
+        try:
+            last = json.loads(read_text(f"{UPDATES}/status.json") or "{}")
+            state, message, at = str(last.get("state", "")), str(last.get("message", ""))[:300], int(last.get("at", 0))
+        except (ValueError, TypeError, AttributeError):
+            return "", ""
+        if state == "applying" and now() - at > 1800:
+            return "failed", "更新中断了，请用 SSH 登录后运行 cdn-panel update"
+        return (state, message) if state in ("applying", "done", "failed") else ("", "")
+
+    def view(self, again=False):
+        state, message = self.status()
+        latest, commit = self.check(again), read_text(f"{HERE}/COMMIT")
+        new, mine = numbers(latest.get("version", "0")), numbers(c.VERSION)
+        return {"version": c.VERSION, "commit": commit, "latest": latest, "state": state, "message": message, "started": STARTED,
+                "ready": os.path.exists(f"{UPDATES}/ready"), "older": "commit" in latest and new < mine,
+                "available": "commit" in latest and (new > mine or new == mine and bool(commit) and commit != latest["commit"])}
+
+    def start(self, nodes):
+        if not os.path.exists(f"{UPDATES}/ready"):
+            raise ApiError(409, "请先用 SSH 登录面板服务器，运行一次 cdn-panel update，之后就可以在这里更新")
+        if self.status()[0] in ("wait", "applying"):
+            raise ApiError(409, "正在更新，请稍等")
+        latest = self.check(again=True)
+        if latest.get("error"):
+            raise ApiError(409, latest["error"])
+        if numbers(latest["version"]) < numbers(c.VERSION):
+            raise ApiError(409, f"GitHub 上的版本（{latest['version']}）比现在用的（{c.VERSION}）还旧，没有更新")
+        self.s.set("update_nodes", "1" if nodes else "")
+        with open(self.request, "w"):
+            pass
+
+
 # ---------- business logic ----------
+
+
 class Panel:
     def __init__(self, store):
-        self.s, self.dns, self.limiter, self.probe = store, Dns(store), Limiter(), Probe(store)
+        self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
 
     # sites
     def site(self, domain):
@@ -589,6 +710,62 @@ class Panel:
     def online(node):
         return bool(node["token_hash"]) and now() - (node["last_seen"] or 0) < OFFLINE_AFTER
 
+    # program updates on the nodes, one machine at a time; the first failure stops the rest
+    def update_nodes(self, actor, node_id=None):
+        with LOCK:
+            chosen = [n for n in self.nodes_view() if n["can_update"] and n["update"].get("state") not in ("wait", "go") and node_id in (None, n["id"])]
+            if not chosen:
+                raise ApiError(409, "这台节点现在不需要更新，或者不在线" if node_id else "没有可以更新的在线节点")
+            for n in chosen:
+                self._upd(n["id"], {"id": secrets.token_hex(8), "state": "wait", "at": now()})
+            self.s.event(actor, "更新节点程序：" + "、".join(n["name"] for n in chosen))
+            return {"count": len(chosen)}
+
+    def _upd(self, node_id, value):
+        self.s.run("UPDATE nodes SET upd=? WHERE id=?", json.dumps(value), node_id)
+
+    def _upd_end(self, node, job, why=""):
+        self._upd(node["id"], {**job, "state": "failed" if why else "done", "message": why, "at": now()})
+        self.s.event(node["name"], f"节点程序更新失败：{why}" if why else f"节点程序已更新到 {c.VERSION}")
+        if why:
+            for n, other in self._upds():
+                if other["state"] == "wait":
+                    self._upd(n["id"], {**other, "state": "failed", "message": f"{node['name']} 更新失败，后面的节点没有继续", "at": now()})
+
+    def _upds(self):
+        rows = self.s.all("SELECT id, name, last_seen, token_hash, stats, upd FROM nodes WHERE upd IS NOT NULL ORDER BY is_primary, id")
+        return [(n, json.loads(n["upd"])) for n in rows]
+
+    def _upd_late(self):
+        for n, job in self._upds():
+            if job["state"] == "go" and now() - job["at"] > 600:
+                self._upd_end(n, job, "" if json.loads(n["stats"] or "{}").get("build") == node_build() else "10 分钟内没有完成")
+            elif job["state"] == "wait" and now() - job["at"] > 3600:
+                self._upd_end(n, job, "节点一直不在线")
+
+    def _update(self, node, body):
+        """-> the update this node should start now, if any"""
+        self._upd_late()
+        jobs = {n["id"]: (n, job) for n, job in self._upds()}
+        mine = jobs.get(node["id"], (0, {}))[1]
+        if mine.get("state") not in ("wait", "go"):
+            return None
+        told, files = body.get("update") or {}, node_files()
+        if told.get("id") == mine["id"] and told.get("state") in ("done", "failed"):
+            self._upd_end(node, mine, str(told.get("message") or "没有说明原因")[:200] if told["state"] == "failed" else "")
+            return None
+        if body.get("stats", {}).get("build") == node_build() and told.get("id") != mine["id"]:
+            self._upd_end(node, mine)  # updated by hand; in our own update the new version is still on trial
+            return None
+        if mine["state"] == "wait":
+            if any(job["state"] == "go" for _, job in jobs.values()):
+                return None
+            first = next(i for i, (n, job) in jobs.items() if job["state"] == "wait" and (i == node["id"] or self.online(n)))
+            if first != node["id"]:
+                return None
+            self._upd(node["id"], {**mine, "state": "go", "at": now()})
+        return {"id": mine["id"], "build": node_build(), "files": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}}
+
     # node protocol
     def join(self, code):
         with LOCK:
@@ -629,6 +806,8 @@ class Panel:
                  for d, i in body.get("certs", {}).items() if d in known}
         health = {d: {k: v for k, v in h.items() if k in ("code", "ms", "error", "at", "list")}
                   for d, h in body.get("health", {}).items() if d in known}
+        self._bans(node, body.get("bans") or {})
+        self._floods(node, body.get("stats", {}).get("guard") or {}, names)
         error = str(body["error"])[:500] if body.get("error") else None
         if error and error != node["error"]:
             self.s.event(node["name"], "配置未生效：" + error[:200])
@@ -638,7 +817,9 @@ class Panel:
                    node["id"])
         primary = next((n for n in nodes if n["is_primary"]), None)
         resp = {"version": self.s.get("version", "0"), "sites": [{k: s[k] for k in SITE_FIELDS} for s in sites],
-                "acme_proxy": None if node["is_primary"] else primary["ip"]}
+                "acme_proxy": None if node["is_primary"] else primary["ip"], "guard": self.guard_for(node)}
+        if update := self._update(node, body):
+            resp["update"] = update
         self._job_results(node, body.get("jobs") or {})
         resp["jobs"] = [{"id": j["id"], "domain": j["domain"], "kind": j["kind"], "paths": json.loads(j["paths"])} for j in
                         self.s.all("SELECT * FROM jobs WHERE kind<>'all' AND ts>=? AND ts>? ORDER BY id", node["created"], now() - 14 * 86400)
@@ -713,15 +894,174 @@ class Panel:
                 self.s.run("INSERT INTO quality VALUES(?,?,?,?,?,?) ON CONFLICT(ts,node,target) DO UPDATE SET "
                            "sent=sent+excluded.sent, recv=recv+excluded.recv, ms=ms+excluded.ms", int(ts), node_id, target, sent, recv, ms)
 
+    # floods
+    def guard(self):
+        return {**GUARD, **json.loads(self.s.get("guard") or "{}")}
+
+    def rules(self):
+        """-> (all numbers, settings of the request check shared by all sites)"""
+        return c.tune(json.loads(self.s.get("tune") or "{}"), strict=False), c.clean_waf(json.loads(self.s.get("waf") or "{}"), strict=False)
+
+    def rules_view(self):
+        tuned, waf = self.rules()
+        groups = [{"id": g, "title": title, "hint": hint, "rows": [
+            {"k": k, "default": d, "low": low, "high": high, "unit": unit, "name": name, "hint": text, "floor": floor[0] if floor else 0}
+            for k, (d, low, high, unit, name, text, *floor) in rows.items()]} for g, (title, hint, rows) in c.TUNE.items()]
+        return {"groups": groups, "values": tuned, "waf": waf, "scanners": list(c.SCANNERS),
+                "classes": [{"id": k, "name": name, "hint": hint} for k, (name, hint) in c.WAF_NAMES.items()],
+                "presets": [{"id": k, "name": name, "hint": hint, "values": {g: {r: {**{x: v[0] for x, v in c.TUNE[g][2].items()}, **sets.get(g, {})}[r] for r in c.TUNE[g][2]}
+                             for g in ("auto", "strict", "ban", "flood", "fw")}} for k, (name, hint, sets) in c.PRESETS.items()]}
+
+    def rules_save(self, raw, actor):
+        """raw: {values: {group: {key: number}}, waf: {...}}; what is not sent stays as it is."""
+        with LOCK:
+            (old, waf), said = self.rules(), []
+            given = raw.get("values") or {}
+            if not isinstance(given, dict) or not all(g in c.TUNE and isinstance(v, dict) and set(v) <= set(c.TUNE[g][2]) for g, v in given.items()):
+                raise ApiError(400, "规则的名称不对")
+            new = c.tune({g: {**v, **given.get(g, {})} for g, v in old.items()})
+            if "waf" in raw and not isinstance(raw["waf"], dict):
+                raise ApiError(400, "攻击拦截的设置格式不对")
+            fresh = c.clean_waf({**waf, **raw.get("waf", {})})  # everything is checked before anything is stored
+            for g, (title, _, rows) in c.TUNE.items():
+                said += [f"{title}·{row[4]} {old[g][k]} → {new[g][k]}" for k, row in rows.items() if new[g][k] != old[g][k]]
+            # only differences are kept, so that better defaults in a later version reach everybody who never changed them
+            self.s.set("tune", json.dumps({g: diff for g, v in new.items() if (diff := {k: n for k, n in v.items() if n != c.TUNE[g][2][k][0]})}))
+            said += [text for k, text in (("off", "攻击类型"), ("own", "自定义拦截规则"), ("scan", "扫描工具名单")) if fresh[k] != waf[k]]
+            self.s.set("waf", json.dumps(fresh))
+            if said:
+                self.s.event(actor, "修改规则：" + "；".join(said[:12]) + (f" 等 {len(said)} 项" if len(said) > 12 else ""))
+
+    def guard_save(self, raw, actor):
+        new = self.guard()
+        for k in ("on", "ban", "month"):
+            if k in raw:
+                new[k] = c.clean_bool(raw[k])
+        if "day_gb" in raw:
+            new["day_gb"] = None if raw["day_gb"] in (None, "") else c.clean_int(raw["day_gb"], 0, 10**6, "每天流量上限")
+        if "allow" in raw:
+            if not isinstance(raw["allow"], list) or len(raw["allow"]) > 200:
+                raise ApiError(400, "白名单最多 200 条")
+            new["allow"] = list(dict.fromkeys(c.clean_net(str(v).strip()) for v in raw["allow"] if str(v).strip()))
+        self.s.set("guard", json.dumps(new))
+        self.s.event(actor, "修改防护设置")
+
+    def seen_admin(self, ip):
+        """The administrator's own address must never end up blocked."""
+        try:
+            ip = str(ipaddress.IPv4Address(ip))
+        except ValueError:
+            return
+        with LOCK:
+            known = json.loads(self.s.get("admins") or "{}")
+            if known.get(ip, 0) < now() - 6 * 3600:
+                known[ip] = now()
+                recent = sorted(known.items(), key=lambda x: -x[1])[:20]
+                self.s.set("admins", json.dumps({k: t for k, t in recent if t > now() - 14 * 86400}))
+
+    def free_ips(self):
+        ips = {n["ip"] for n in self.s.all("SELECT ip FROM nodes")} | {ip for found in list(self.dns.extra.values()) for ip in found}
+        ips |= {k for k, t in json.loads(self.s.get("admins") or "{}").items() if t > now() - 14 * 86400}
+        for s in self.s.sites():
+            ips |= {h for h in [s["origin_host"], *(o["host"] for o in s["options"]["origins"])] if re.fullmatch(r"[0-9.]+", h)}
+        return sorted(ips) + self.guard()["allow"]
+
+    @staticmethod
+    def checker(free):
+        """-> function telling whether an address is on the list. Built once, used for thousands of addresses."""
+        nets = [ipaddress.IPv4Network(n) for v in (*free, *c.CLOUDFLARE, *c.LOCAL) for n in c.nets(v)]
+        return lambda ip: (lambda addr: any(addr in n for n in nets))(ipaddress.IPv4Address(ip))
+
+    def day_cap(self, conf, limit, cap):
+        if conf["day_gb"] is not None:
+            return conf["day_gb"] * 2**30
+        return int(max(cap["least"] * 2**30, limit * cap["share"] / 100)) if limit else 0
+
+    def guard_for(self, node):
+        conf, free, (tuned, waf) = self.guard(), self.free_ips(), self.rules()
+        used, limit = rules.usage({**node, "probe": self.probe.view(node["probe_id"]), "month": self.month_net(node["id"])})
+        if not self.s.get("guard_secret"):
+            self.s.set("guard_secret", secrets.token_hex(16))
+        ban, is_free = conf["on"] and conf["ban"], self.checker(free)
+        rows = self.s.all("SELECT ip,max(until) until FROM bans WHERE until>? GROUP BY ip ORDER BY 2 DESC LIMIT 5000", now()) if conf["on"] else []
+        again = self.s.all("SELECT ip,count(*) n FROM bans WHERE until>? AND node IS NOT NULL GROUP BY ip LIMIT 5000", now() - 86400) if ban else []
+        return {"on": conf["on"], "ban": ban, "day": self.day_cap(conf, limit, tuned["cap"]) if conf["on"] else 0, "tune": tuned, "waf": waf,
+                "month": bool(conf["on"] and conf["month"] and limit and used >= limit * tuned["cap"]["stop"] / 100), "pass": json.loads(self.s.get("guard_pass") or "{}").get(str(node["id"]), ""),
+                "free": free, "secret": self.s.get("guard_secret"), "again": {r["ip"]: r["n"] for r in again},
+                "bans": {r["ip"]: r["until"] - now() for r in rows if not is_free(r["ip"])}}
+
+    def _bans(self, node, new):
+        is_free = self.checker(self.free_ips() if new else [])
+        for ip, b in list(new.items())[:2000]:
+            try:
+                ip, ts, until = str(ipaddress.IPv4Address(ip)), int(b["ts"]), int(b["until"])
+                # the answer to an earlier report may have been lost, and another machine may have been quicker
+                if is_free(ip) or not now() < until < now() + 8 * 86400 or self.s.one("SELECT 1 FROM bans WHERE ip=? AND (until>? OR (ts=? AND node=?))", ip, now(), ts, node["id"]):
+                    continue
+                self.s.run("INSERT INTO bans(ip,ts,until,why,domain,node) VALUES(?,?,?,?,?,?)", ip, ts, until, str(b.get("why", ""))[:40], str(b.get("domain", ""))[:253], node["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    def _floods(self, node, new, names):
+        old = json.loads(node["stats"] or "{}").get("guard") or {}
+        was, has = old.get("attack") or {}, new.get("attack") or {}
+        for d in names & set(has) - set(was):
+            self.s.event(node["name"], f"{d} 正在被大量访问（{str(has[d].get('why', ''))[:60]}），已自动收紧防护")
+        for d in names & set(was) - set(has):
+            self.s.event(node["name"], f"{d} 已恢复平静，防护回到平时的设置")
+        if new.get("stop") != old.get("stop"):
+            say = {"day": "今天的流量用到了上限，已暂停服务，北京时间 0 点恢复", "month": "本月流量快用完，已暂停服务"}
+            if new.get("stop") or old.get("stop"):
+                self.s.event(node["name"], say.get(new.get("stop"), "流量上限已解除，恢复服务"))
+
+    def guard_view(self):
+        names = {n["id"]: n["name"] for n in self.s.all("SELECT id,name FROM nodes")}
+        rows = self.s.all("SELECT ip,ts,until,why,domain,node FROM bans WHERE until>? ORDER BY ts DESC, id DESC LIMIT 500", now())
+        day = self.s.one("SELECT count(*) n, count(DISTINCT ip) ips FROM bans WHERE ts>?", now() - 86400)
+        return {"now": now(), "conf": self.guard(), "bans": [{**r, "node": names.get(r["node"], "手动" if r["node"] is None else "—")} for r in rows], "day": day,
+                "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"], "free": self.free_ips()}
+
+    def ban(self, raw, actor):
+        try:
+            ip = str(ipaddress.IPv4Address(str(raw.get("ip", "")).strip()))
+        except ValueError:
+            raise ApiError(400, "请填写一个 IPv4 地址") from None
+        if self.checker(self.free_ips())(ip):
+            raise ApiError(400, "这个 IP 在白名单里，或者是你自己、节点、源站、Cloudflare 或内网的地址，不能封禁")
+        hours = c.clean_int(raw.get("hours", 24), 1, 720, "封禁时长")
+        self.s.run("INSERT INTO bans(ip,ts,until,why,domain,node) VALUES(?,?,?,?,'',NULL)", ip, now(), now() + hours * 3600, "手动封禁")
+        self.s.event(actor, f"封禁 {ip} {hours} 小时")
+
+    def unban(self, ip, actor):
+        if ip == "all":
+            self.s.run("DELETE FROM bans WHERE until>?", now())
+        elif not self.s.run("DELETE FROM bans WHERE ip=?", ip).rowcount:
+            raise ApiError(404, "这个 IP 没有被封禁")
+        self.s.event(actor, "解封全部 IP" if ip == "all" else f"解封 {ip}")
+
+    def day_pass(self, node_id, on, actor):
+        node = self.node(node_id)
+        with LOCK:
+            saved = {k: v for k, v in json.loads(self.s.get("guard_pass") or "{}").items() if v >= cdn_probe.date(now()) and k != str(node_id)}
+            if on:
+                saved[str(node_id)] = cdn_probe.date(now())
+            self.s.set("guard_pass", json.dumps(saved))
+        self.s.event(actor, f"节点 {node['name']} 今天{'不限制流量' if on else '恢复流量上限'}")
+
+    def month_net(self, node_id):
+        t = time.gmtime(now() + 28800)  # month boundaries in Beijing time
+        month = calendar.timegm((t.tm_year, t.tm_mon, 1, 0, 0, 0)) - 28800
+        return self.s.one("SELECT coalesce(sum(rx),0) rx, coalesce(sum(tx),0) tx FROM net WHERE node=? AND ts>=?", node_id, month)
+
     # read side
     def nodes_view(self):
+        with LOCK:
+            self._upd_late()
         version, out, today = self.s.get("version", "0"), [], cdn_probe.date(now())
-        # month boundaries in Beijing time
-        t = time.gmtime(now() + 28800)
-        month = calendar.timegm((t.tm_year, t.tm_mon, 1, 0, 0, 0)) - 28800
-        quality = rules.quality(self.s.all("SELECT * FROM quality WHERE ts>?", now() - rules.WINDOW), now())
+        conf, tuned, build, passed = self.guard(), self.rules()[0], node_build(), json.loads(self.s.get("guard_pass") or "{}")
+        quality = rules.quality(self.s.all("SELECT * FROM quality WHERE ts>?", now() - tuned["plan"]["window"] * 3600), now(), tuned["plan"])
         for n in self.s.all("SELECT * FROM nodes ORDER BY is_primary DESC, id"):
-            net = self.s.one("SELECT coalesce(sum(rx),0) rx, coalesce(sum(tx),0) tx FROM net WHERE node=? AND ts>=?", n["id"], month)
+            net = self.month_net(n["id"])
             joined = bool(n["token_hash"])
             out.append({**{k: n[k] for k in ("id", "name", "region", "ip", "last_seen", "error", "limit_gb")}, "probe": self.probe.view(n["probe_id"]),
                         "probe_id": None if n["probe_id"] is None else str(n["probe_id"]), "cut": read_cut(n["cut"]), "over": bool(n["over"]) and (n["over"] == "-" or n["over"] > today),
@@ -730,6 +1070,9 @@ class Panel:
                         "quality": quality.get(n["id"]), "month": net, "health": json.loads(n["health"] or "{}"), "certs": json.loads(n["certs"] or "{}"),
                         "cert_errors": json.loads(n["cert_errors"] or "{}")})
             out[-1]["spent"] = rules.over_limit(out[-1])
+            out[-1].update(cap=self.day_cap(conf, rules.usage(out[-1])[1], tuned["cap"]) if conf["on"] else 0, passed=passed.get(str(n["id"])) == today,
+                           old=joined and self.online(n) and out[-1]["stats"].get("build") != build, update=json.loads(n["upd"] or "{}"))
+            out[-1]["can_update"] = out[-1]["old"] and "version" in out[-1]["stats"]
         return out
 
     def overview(self, span, domain=None):
@@ -749,7 +1092,7 @@ class Panel:
             f"SELECT (ts+{offset})/{step}*{step}-{offset} t, {cols} FROM traffic WHERE {where} GROUP BY t", *args)}
         empty = dict(req=0, bytes=0, hits=0, hit_bytes=0, e4=0, e5=0)
         series = [rows.get(t) or {"t": t, **empty} for t in range(start, now() + 1, step)]
-        nodes = self.nodes_view()
+        nodes, conf, rule = self.nodes_view(), self.guard(), self.rules()[0]["plan"]
         ips = {n["ip"] for n in nodes}
         per = {r["domain"]: r for r in self.s.all(f"SELECT domain, {cols} FROM traffic WHERE ts>=? GROUP BY domain", start)}
         sites = []
@@ -761,11 +1104,12 @@ class Panel:
             certs = [n["certs"][d]["expires"] for n in nodes if n["joined"] and d in n["certs"]]
             sites.append({**{k: s[k] for k in SITE_FIELDS}, "enabled": bool(s["enabled"]), "buffering": bool(s["buffering"]),
                           "dns": dns, "dns_ips": found or [],
-                          "plan": rules.plan(d, found, nodes) if s["enabled"] and found is not None else None, "cert_expires": min(certs) if certs else None,
+                          "plan": rules.plan(d, found, nodes, rule) if s["enabled"] and found is not None else None, "cert_expires": min(certs) if certs else None,
                           "cert_error": next((n["cert_errors"][d] for n in nodes if d in n["cert_errors"]), None),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
-        return {"now": now(), "step": step, "series": series, "nodes": nodes, "sites": sites,
+        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule,
+                "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
 
@@ -833,6 +1177,7 @@ STATIC = {"/": ("web/index.html", "text/html"), "/app.js": ("web/app.js", "text/
           "/style.css": ("web/style.css", "text/css"), "/icon.svg": ("web/icon.svg", "image/svg+xml"),
           "/cdn_agent.py": ("cdn_agent.py", "text/plain"), "/cdn_common.py": ("cdn_common.py", "text/plain"),
           "/cdn-panel.sh": ("install.sh", "text/plain")}
+STATIC |= {f"/{f}": (f"web/{f}", "image/webp") for f in sorted(os.listdir(os.path.join(HERE, "web"))) if re.fullmatch(r"guide-[a-z0-9-]+\.webp", f)}
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
@@ -952,6 +1297,7 @@ class Handler(BaseHTTPRequestHandler):
             if not check_password(stored, str(data.get("password", ""))):
                 raise ApiError(401, "密码不对")
             p.limiter.clear(ip)
+            p.seen_admin(ip)
             token = secrets.token_urlsafe(32)
             p.s.run("INSERT INTO sessions VALUES(?,?)", sha(token), now() + SESSION_DAYS * 86400)
             p.s.event("管理员", f"登录面板（{ip}）")
@@ -961,6 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
         if not session:
             self.close_connection = True
             raise ApiError(401, "请先登录")
+        p.seen_admin(self.ip())
         self.authed(path, method, query, session)
 
     def authed(self, path, method, query, session):
@@ -985,6 +1332,19 @@ class Handler(BaseHTTPRequestHandler):
                 p.s.set("password", hash_password(str(data.get("new", ""))))
                 p.s.run("DELETE FROM sessions WHERE hash<>?", sha(session))
                 p.s.event(actor, "修改登录密码")
+            case ("GET", "update"):
+                return self.send(200, p.updater.view("again" in query))
+            case ("POST", "update"):
+                p.limiter.attempt(self.ip())
+                if not check_password(p.s.get("password"), str(data.get("password", ""))):
+                    raise ApiError(403, "登录密码不对")
+                p.limiter.clear(self.ip())
+                p.updater.start(c.clean_bool(data.get("nodes")))
+                p.s.event(actor, "更新面板")
+            case ("POST", "nodes", "update"):
+                return self.send(200, p.update_nodes(actor))
+            case ("POST", "nodes", node_id, "update"):
+                return self.send(200, p.update_nodes(actor, int(node_id)))
             case ("POST", "sites"):
                 p.save_site(data, actor)
             case ("PUT", "sites", domain):
@@ -1003,6 +1363,20 @@ class Handler(BaseHTTPRequestHandler):
                 p.add_job(domain, data, actor)
             case ("POST", "sites", domain, "dev"):
                 p.dev_mode(domain, c.clean_bool(data.get("on")), actor)
+            case ("GET", "guard"):
+                return self.send(200, p.guard_view())
+            case ("GET", "rules"):
+                return self.send(200, p.rules_view())
+            case ("PUT", "rules"):
+                p.rules_save(data, actor)
+            case ("PUT", "guard"):
+                p.guard_save(data, actor)
+            case ("POST", "guard", "bans"):
+                p.ban(data, actor)
+            case ("DELETE", "guard", "bans", ip):
+                p.unban(ip, actor)
+            case ("POST", "nodes", node_id, "pass"):
+                p.day_pass(int(node_id), c.clean_bool(data.get("on")), actor)
             case ("GET", "probe"):
                 return self.send(200, p.probe_info())
             case ("POST", "probe", "read"):
@@ -1029,6 +1403,12 @@ class Handler(BaseHTTPRequestHandler):
 def serve():
     store = Store()
     Handler.panel = Panel(store)
+    if store.get("update_nodes"):  # asked for together with the update that has just restarted us
+        store.set("update_nodes", "")
+        try:
+            Handler.panel.update_nodes("面板更新")
+        except ApiError:
+            pass
     Handler.panel.dns.start()
     Handler.panel.probe.start()
     host, port = LISTEN.rsplit(":", 1)
@@ -1049,6 +1429,7 @@ cdnctl warm <域名> <网址...>       预热
 cdnctl node-add <名称> <IP> [地区] 添加节点，输出接入命令
 cdnctl node-code <编号>           重新生成接入命令
 cdnctl node-primary <编号>
+cdnctl node-update [编号]         更新全部节点或一台节点的程序
 cdnctl probe <探针网址|off>       从探针读取每台机器的剩余流量"""
 
 
@@ -1099,6 +1480,8 @@ def cli(args):
             print(p.join_code(int(node_id), actor)["command"])
         case ["node-primary", node_id]:
             p.make_primary(int(node_id), actor)
+        case ["node-update", *node_id]:
+            print(f"已安排 {p.update_nodes(actor, int(node_id[0]) if node_id else None)['count']} 台节点逐台更新，进度见面板“自建节点”页")
         case ["probe", "off"]:
             p.probe_off(actor)
             print("已停用")
