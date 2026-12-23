@@ -1,0 +1,175 @@
+"""Decides which nodes each domain should use. Pure functions, no I/O.
+
+Rules, in order:
+ 1. A node must be healthy: online, config applied, nginx running, certificate present,
+    origin reachable, monthly traffic below the point set for that node (90% of its limit by default).
+    If traffic is the only thing wrong with every node, the one with most left keeps serving.
+ 2. A new node is only a backup until it has been measured for 24 hours (one evening peak included).
+ 3. Nodes are ranked by measured cost, never by country: latency to the three mainland carriers
+    plus 20 ms per 1% loss, taken from the worse hours of the last 3 days, plus the extra
+    time that node needs to reach the site's origin.
+ 4. The best node serves; a second one joins only when it is nearly as good. The rest are backups.
+ 5. A node already in use is kept unless another is clearly better, so DNS does not flap.
+"""
+import cdn_common as c
+
+WINDOW, MATURE = 72 * 3600, 24
+LOSS_MS, JOIN_MS, STAY_MS, MAX_ACTIVE = 20, 20, 35, 2
+CUT = {"n": 90, "unit": "%"}
+SPENT = "流量用到了设定值"
+
+
+def quality(rows, now):
+    """rows: dicts ts,node,target,sent,recv,ms -> {node: {score, hours, isp:{name:{ms,loss}}, origin:{domain:ms}}}"""
+    rows = [r for r in rows if r["ts"] > now - WINDOW]
+    # a carrier that answers nobody says nothing about any node
+    alive = {r["target"].split("/")[0] for r in rows if "/" in r["target"] and r["recv"]}
+    out, by_node = {}, {}
+    for r in rows:
+        by_node.setdefault(r["node"], []).append(r)
+    for node, mine in by_node.items():
+        hours = {}
+        for r in mine:
+            isp = r["target"].split("/")[0]
+            if "/" in r["target"] and isp in alive and r["sent"]:
+                hours.setdefault(r["ts"], {}).setdefault(isp, []).append(r)
+        scores = sorted(sum(_cost(t) for t in h.values()) / len(h) for h in hours.values())
+        day = [r for r in mine if r["ts"] > now - 86400]
+        isps = {}
+        for isp in c.PING_TARGETS:
+            merged = {}
+            for r in day:
+                if r["target"].startswith(isp + "/"):
+                    m = merged.setdefault(r["target"], {"sent": 0, "recv": 0, "ms": 0})
+                    for k in m:
+                        m[k] += r[k]
+            if merged and isp in alive:
+                ms, loss = _measure(list(merged.values()))
+                isps[isp] = {"ms": None if ms is None else round(ms), "loss": round(loss, 1)}
+        origin = {}
+        for r in day:
+            if r["target"].startswith("o:") and r["recv"]:
+                o = origin.setdefault(r["target"][2:], [0, 0])
+                o[0] += r["ms"]
+                o[1] += r["recv"]
+        out[node] = {"score": round(scores[int((len(scores) - 1) * .8)]) if scores else None, "hours": len(scores), "seen": len({r["ts"] for r in mine}),
+                     "isp": isps, "origin": {d: round(a / b) for d, (a, b) in origin.items()}}
+    return out
+
+
+def _measure(targets):
+    """Loss of the better target: carriers' servers sometimes drop pings on purpose."""
+    loss = min(100 - 100 * t["recv"] / t["sent"] for t in targets if t["sent"])
+    got = [t["ms"] / t["recv"] for t in targets if t["recv"]]
+    return (sum(got) / len(got) if got else None), loss
+
+
+def _cost(targets):
+    ms, loss = _measure(targets)
+    return 2000 if ms is None else ms + loss * LOSS_MS
+
+
+def blocked(node, domain, any_cert, any_origin):
+    """Why this node cannot serve the domain now, or None."""
+    if not node["joined"]:
+        return "还没有接入"
+    if not node["online"]:
+        return "离线"
+    if node["error"]:
+        return "配置未生效"
+    if node["stats"].get("nginx") is False:
+        return "Nginx 未运行"
+    if any_cert and domain not in node["certs"]:
+        return "证书还没同步"
+    h = node["health"].get(domain)
+    if any_origin and h and not origin_ok(h):
+        return "连不上源站"
+    return SPENT if over_limit(node) else None
+
+
+def origin_ok(h):
+    return bool(h.get("code")) and h["code"] < 500
+
+
+def usage(node):
+    """-> (used, limit) in bytes. The probe knows each machine's billing rule and reset day, so its figures win over our own count."""
+    p, own = node.get("probe"), (node.get("limit_gb") or 0) * 2**30
+    if p and p["used"] is not None:
+        return p["used"], p["limit"] or own
+    return node["month"]["rx"] + node["month"]["tx"], (p and p["limit"]) or own
+
+
+def used_up(used, limit, cut=None):
+    cut = cut or CUT
+    stop = cut["n"] * 2**30 if cut["unit"] == "GB" else limit * cut["n"] / 100
+    return bool(limit and used >= limit or stop and used >= stop)
+
+
+def over_limit(node):
+    """`over`: what the last good reading said. It holds while the probe is silent, so an outage of the probe cannot bring a spent machine back."""
+    if node.get("over") and not (node.get("probe") and node["probe"]["used"] is not None):
+        return True
+    return used_up(*usage(node), node.get("cut"))
+
+
+def _choose(pool, used):
+    cost = lambda i: i["cost"] if i["cost"] is not None else 9999
+    best = min(pool, key=lambda i: (cost(i) * .85 - 10 if i["id"] in used else cost(i), i["id"]))
+    near = sorted((i for i in pool if i is not best and cost(i) - cost(best) <= (STAY_MS if i["id"] in used else JOIN_MS)),
+                  key=lambda i: (i["id"] not in used, cost(i), i["id"]))
+    return [best] + near[:MAX_ACTIVE - 1]
+
+
+def plan(domain, dns_ips, nodes):
+    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why}]}"""
+    any_cert = any(domain in n["certs"] for n in nodes if n["online"])
+    any_origin = any(origin_ok(n["health"][domain]) for n in nodes if n["online"] and domain in n["health"])
+    ready, rows = [], []
+    for n in nodes:
+        why = blocked(n, domain, any_cert, any_origin)
+        q = n.get("quality") or {}
+        item = {"id": n["id"], "name": n["name"], "ip": n["ip"], "role": "off" if why else "backup", "why": why, "cost": None}
+        rows.append(item)
+        if not why:
+            ready.append((n, q, item))
+    if not ready:  # better a machine that is nearly out of traffic than no website
+        spent = [(n, item) for n, item in zip(nodes, rows) if item["why"] == SPENT]
+        if spent:
+            left = lambda n: (lambda used, limit: limit - used if limit else -used)(*usage(n))
+            n, item = max(spent, key=lambda x: (left(x[0]) > 0 and x[0]["ip"] in dns_ips, left(x[0]), -x[0]["id"]))
+            item["why"] = SPENT + "，但没有别的节点可换，先继续用"
+            ready.append((n, n.get("quality") or {}, item))
+    known = [q["origin"][domain] for _, q, _ in ready if domain in q.get("origin", {})]
+    for n, q, item in ready:
+        if q.get("score") is not None:
+            # a request is roughly two round trips in the health check, one on a warm connection
+            item["cost"] = q["score"] + (round((q["origin"][domain] - min(known)) / 2) if domain in q.get("origin", {}) else 0)
+        # a machine whose pings never work has been here long enough too, it just has no score
+        item["mature"] = q.get("hours", 0) >= MATURE or (q.get("score") is None and q.get("seen", 0) >= MATURE)
+        item["used"] = n["ip"] in dns_ips
+    items, order = [i for _, _, i in ready], {"active": 0, "backup": 1, "new": 2, "off": 3}
+    done = lambda status, want: {"status": status, "want": want, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why")} for i in
+                                 sorted(rows, key=lambda i: (order[i["role"]], i["cost"] if i["cost"] is not None else 9999, i["id"]))]}
+    if not items:
+        return done("none", [])
+    used, watch = [i for i in items if i["used"]], False
+    if len(items) == 1:
+        want = items
+    elif used and not all(i["mature"] for i in used):
+        want, watch = used, True  # too early to judge the node in use
+    else:
+        pool = [i for i in items if i["mature"] and i["cost"] is not None] or \
+               [i for i in items if i["cost"] is not None] or [min(items, key=lambda i: (not i["used"], i["id"]))]
+        want, now = None, {i["id"] for i in pool if i["used"]}
+        for _ in range(5):  # settle here, so that following the advice never leads to another piece of advice
+            want = _choose(pool, now)
+            if {i["id"] for i in want} == now:
+                break
+            now = {i["id"] for i in want}
+    for i in want:
+        i["role"] = "active"
+    for i in items:
+        if i["role"] == "backup" and not i["mature"]:
+            i["role"], i["why"] = "new", "测量不足 24 小时，先做备用"
+    ips = [i["ip"] for i in want]
+    return done("change" if set(dns_ips) != set(ips) else "watch" if watch else "ok", ips)

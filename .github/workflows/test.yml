@@ -1,0 +1,34 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning install.sh install-node.sh deploy/install-panel.sh
+      - run: node --check web/app.js
+      - run: /usr/bin/python3 -B -m unittest tests.test_all
+      - run: sudo systemctl stop apache2 nginx || true
+      - run: sudo THROWAWAY=1 bash tests/install_test.sh
+  debian:
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [12, 13]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          printf 'FROM debian:%s\nRUN apt-get update -q && apt-get install -y -q systemd systemd-sysv dbus python3 openssl curl\nCMD ["/sbin/init"]\n' ${{ matrix.release }} | docker build -q -t box -
+          docker run -d --name box --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw -v "$PWD:/repo:ro" box
+          sleep 5
+          docker exec box bash -c 'cp -a /repo /root/repo && chown -R root:root /root/repo && cd /root/repo && python3 -B -m unittest tests.test_all'
+          docker exec -e THROWAWAY=1 box bash /root/repo/tests/install_test.sh

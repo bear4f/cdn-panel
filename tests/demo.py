@@ -1,0 +1,58 @@
+"""Local preview with made-up data. Never used on a server."""
+import json, os, random, sys, tempfile, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+d = tempfile.mkdtemp()
+os.environ.update(CDN_DB=d + "/demo.db", CDN_DEV="1", CDN_LISTEN="127.0.0.1:9455", CDN_URL="https://panel.example.com")
+import cdn_panel as P
+s = P.Store(); p = P.Panel(s); s.set("password", P.hash_password("demo-preview-only"))
+for n, ip, r in (("新加坡 1", "192.0.2.1", "新加坡"), ("东京 1", "192.0.2.2", "日本"), ("香港 1", "192.0.2.3", "香港")): p.add_node(dict(name=n, ip=ip, region=r), "管理员")
+for x, h, port, prof in (("shop.example.com", "198.51.100.5", 8080, "wordpress"), ("app.example.com", "198.51.100.6", 80, "app"), ("chat.example.com", "198.51.100.6", 12889, "app")): p.save_site(dict(domain=x, origin_host=h, origin_port=port, cache_profile=prof), "管理员")
+now = P.now(); v = s.get("version"); random.seed(4)
+g = 1 << 30
+for i, seen in ((1, now + 86400), (2, now - 1000)):
+    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=?,health=?,certs=? WHERE id=?", str(i), seen, v, json.dumps(dict(load=.32, cpus=2, mem_total=g, mem_used=.8 * g, disk_total=40 * g, disk_used=9 * g, nginx=True)),
+          json.dumps({"shop.example.com": dict(code=200, ms=412), "app.example.com": dict(code=200, ms=530), "chat.example.com": dict(code=0, error="连接超时")}), json.dumps({x: dict(fp="x", expires=now + 80 * 86400) for x in ("shop.example.com", "app.example.com")}), i)
+for hour in range(720):
+    t = now // 3600 * 3600 - hour * 3600
+    s.run("INSERT INTO net VALUES(?,?,?,?)", t, 1, 4 << 20, 9 << 20)
+    for x, k in (("shop.example.com", 300), ("app.example.com", 90)):
+        q = int(k * random.uniform(.3, 1.6)); b = q * 21000; s.run("INSERT INTO traffic VALUES(?,?,?,?,?,?,?,?,?)", t, 1, x, q, b, int(q * .55), int(b * .7), 2, hour % 9 == 0)
+import cdn_common as C
+for hour in range(40):
+    t = now // 3600 * 3600 - hour * 3600
+    for n, base, lost in ((1, 52, 0), (2, 88, 4), (3, 38, 0)):
+        if n == 3 and hour > 6: continue
+        for i, (isp, ips) in enumerate(C.PING_TARGETS.items()):
+            for ip in ips: s.run("INSERT INTO quality VALUES(?,?,?,?,?,?)", t, n, f"{isp}/{ip}", 120, 120 - lost, (120 - lost) * (base + 9 * i))
+        for x in ("shop.example.com", "app.example.com"): s.run("INSERT INTO quality VALUES(?,?,?,?,?,?)", t, n, "o:" + x, 60, 60, 60 * (300 + 40 * n))
+s.run("UPDATE nodes SET token_hash='3',last_seen=?,applied=?,limit_gb=500,stats=(SELECT stats FROM nodes WHERE id=1),health=(SELECT health FROM nodes WHERE id=1),certs=(SELECT certs FROM nodes WHERE id=1) WHERE id=3", now + 86400, v)
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+day = lambda n: time.strftime("%Y-%m-%d", time.localtime(now + n * 86400))
+mk = lambda i, name, used, limit, exp: dict(id=i, name=name, mem_total=i << 30, month_used=used * g, month_rx=used * g // 2, month_tx=used * g // 2, traffic_limit=limit * g, traffic_mode="sum", traffic_reset_day=5, month_start=day(-20), expires_at=day(exp), online=True, last_seen=now, metrics=dict(uptime=9000 * i))
+class Hub(BaseHTTPRequestHandler):
+    """Stands in for the user's own server monitor."""
+    def do_GET(self):
+        ok = self.path == "/api/nodes"; self.send_response(200 if ok else 404); self.end_headers()
+        if ok: self.wfile.write(json.dumps(dict(nodes=[mk(1, "Alpha Cloud SG CN2", 13, 1024, 1020), mk(2, "Tokyo", 470, 500, 5), mk(3, "香港 1", 210, 1024, 200), mk(9, "Other", 1, 0, 90)])).encode())
+    def log_message(self, *a): pass
+hub = ThreadingHTTPServer(("127.0.0.1", 9456), Hub); threading.Thread(target=hub.serve_forever, daemon=True).start()
+s.set("probe_url", "http://127.0.0.1:9456"); s.run("UPDATE nodes SET probe_id=id WHERE id<3"); p.probe.fetch(); P.Panel = lambda store: p
+dom = "shop.example.com"; rows = []
+s.run("UPDATE sites SET options=? WHERE domain=?", json.dumps(C.clean_options(dict(waf="block", ip_deny=["203.0.113.80"], hotlink=True, hotlink_allow=["example.com"], limits=[dict(path="/wp-login.php", n=10)], rules=[dict(path="/old/*", action="redirect301", value="/new/$1"), dict(path="/about", action="cache", value=2)],
+    res_headers=[dict(name="X-Robots-Tag", value="noarchive")], origins=[dict(host="198.51.100.7", port=8080, backup=True)]))), dom)
+h = json.loads(s.one("SELECT health FROM nodes WHERE id=1")["health"]); h[dom]["list"] = [dict(addr="198.51.100.5:8080", code=0, error="连接超时"), dict(addr="198.51.100.7:8080", code=200, ms=412)]; s.run("UPDATE nodes SET health=? WHERE id=1", json.dumps(h))
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Version/18.0 Mobile Safari/604.1", "Mozilla/5.0 (Linux; Android 14) Mobile MicroMessenger/8.0", "Mozilla/5.0 (Macintosh) Version/17 Safari/605.1.15")
+for i in range(6000):
+    t = now - random.random() ** 1.5 * 6.5 * 86400; ip = f"203.0.113.{random.randrange(1, 90)}"; u = random.choice(UA); r = random.random()
+    if r < .55: row = ("GET", random.choice(("/", "/", "/about", "/shop/", "/blog/hello-world/", "/2026/一篇标题很长很长的中文文章/")), "", 200, 24000, random.randrange(80, 900), "", random.choice(("", "https://www.google.com/", "https://www.baidu.com/", "https://shop.example.com/")), u, "", 0)
+    elif r < .85: row = ("GET", "/wp-content/themes/a/style.css", "ver=6.4", 200, 9000, 2, random.choice(("HIT", "HIT", "MISS")), "https://shop.example.com/", u, "", 0)
+    elif r < .93: row = ("GET", random.choice(("/.env", "/.git/config", "/backup.sql")), "", 403, 150, 0, "", "", "python-requests/2.31", "waf-file", 1)
+    elif r < .96: row = ("POST", "/wp-login.php", "", 429, 160, 0, "", "", "curl/8.0", "rate", 1)
+    else: row = ("GET", "/missing-page", "token=***", random.choice((404, 404, 502)), 900, 210, "", "", "Go-http-client/1.1", "", 0)
+    rows.append([t, dom, ip, *row, "HTTP/2.0"])
+for i in range(0, 6000, 2000): p._requests(1, rows[i:i + 2000], {dom})
+p.add_job(dom, dict(kind="url", paths=["/style.css", "/logo.png"]), "管理员"); p._job_results(dict(id=1), {"1": dict(n=3)}); p.add_job(dom, dict(kind="warm", paths=["/a.css"]), "管理员"); p.purge(dom, "管理员")
+P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"]}.get(d, ["192.0.2.1"])
+P.serve()
