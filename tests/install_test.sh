@@ -33,6 +33,7 @@ no bash install.sh update --yes
 gone /opt/cdn-panel /etc/cdn-panel.env /usr/local/bin/cdn-panel
 
 step "install with nginx and a certificate"
+ss -ltnpH "( sport = :80 or sport = :443 )"  # who is in the way, if the next line fails
 CDN_PASSWORD=first-password-1 bash install.sh install --yes --domain $D
 get https://$D/healthz; login first-password-1 https://$D; no login wrong-password-1 https://$D
 [ "$(curl -s -o /dev/null -w '%{http_code}' http://$D/)" = 301 ]
