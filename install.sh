@@ -461,6 +461,10 @@ do_node_uninstall() {
   ! command -v nft >/dev/null || nft delete table inet cdn_guard 2>/dev/null || true
   sed -i -e 's/worker_connections 8192; # cdn-node: was 768/worker_connections 768;/' -e '/# cdn-node$/d' /etc/nginx/nginx.conf
   if nginx -t >/dev/null 2>&1; then systemctl reload nginx; else warn "Nginx 配置检查没有通过，请运行 nginx -t 查看"; fi
+  if ls /var/lib/cdn-node/backup/*.cdnbak >/dev/null 2>&1; then  # perhaps the last copies there are
+    install -d -m 700 /root/cdn-panel-copies; cp -p /var/lib/cdn-node/backup/*.cdnbak /root/cdn-panel-copies/
+    say "面板的异地备份留在 /root/cdn-panel-copies，不需要的话可以删除"
+  fi
   rm -rf "$NODE" /etc/cdn-node /var/lib/cdn-node /var/cache/nginx/cdn /etc/nginx/cdn-lists /etc/nginx/cdn-pages; rm -f /var/log/nginx/cdn-stats.log*
   has_panel || rm -f "$SELF"
   ok "节点已卸载。记得在面板里也删除这台节点"

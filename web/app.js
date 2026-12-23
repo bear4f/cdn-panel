@@ -107,7 +107,7 @@ function dialog(title, ...body) {
   d.close = () => { if (calm.matches) return shut(); d.classList.add('out'); setTimeout(shut, 150); };
   d.addEventListener('cancel', e => { e.preventDefault(); d.close(); });
   d.addEventListener('close', () => d.remove());
-  document.body.append(d); d.showModal(); d.querySelector('.db :is(input,select,textarea,button)')?.focus();
+  document.body.append(d); d.showModal(); (d.querySelector('[autofocus]') || d.querySelector('.db :is(input,select,textarea,button)'))?.focus();
   return d;
 }
 function confirmBox(title, text, action, fn, danger = true) {
@@ -295,6 +295,56 @@ function alerts(d) {
   const more = all.length > 3 && h('button', { class: 'link', 'aria-expanded': String(!!state.open), onclick: () => { state.open = !state.open; [...list.children].forEach((l, i) => { l.hidden = i > 2 && !state.open; }); more.textContent = state.open ? '收起' : `展开全部 ${all.length} 项`; more.setAttribute('aria-expanded', state.open); } }, state.open ? '收起' : `展开全部 ${all.length} 项`);
   return h('section', { class: 'card alerts' }, h('div', { class: 'row' }, h('h2', {}, '需要留意', h('span', { class: 'badge' }, String(all.length))), more), list);
 }
+// what the panel found out by itself: the problem, the likely reason and what to do about it
+const LEVEL = { bad: ['bad', 'x', '要尽快处理'], warn: ['warn', 'warn', '建议处理'], tip: ['', 'book', '可以更好'] };
+const openLogs = (domain, q) => { state.log = { minutes: '1440', who: '', ...q }; location.hash = `#/site/${domain}/logs`; };
+function healthCard(d) {
+  const box = h('section', { class: 'card health' });
+  const set = r => { d.health = r; paint(); };
+  const run = (path, body, done) => async e => { const b = e.currentTarget; b.disabled = true; try { set(await api('health/' + path, 'POST', body)); toast(done); } catch (err) { b.disabled = false; toast(err.message, true); } };
+  const act = i => i.to ? h('a', { class: 'btn', href: i.to }, i.t) : i.log ? h('button', { class: 'btn', type: 'button', onclick: () => openLogs(i.log, i.q) }, i.t)
+    : h('button', { class: 'btn', type: 'button', onclick: () => { const x = d.sites.find(s => s.domain === i.ban); x ? banIp(x, i.ip, 'ip_deny') : toast('这个域名已经不在了', true); } }, i.t);
+  const hide = r => {
+    const f = form([h('p', { class: 'muted' }, r.title), field('多久不再提醒', select('days', '7', { 7: '7 天', 30: '30 天', 0: '一直不提醒' }), '只是不显示，问题本身还在。之后可以在这张卡片里恢复')], '忽略', async v => { set(await api('health/ignore', 'POST', { keys: r.keys, days: +v.days })); dl.close(); }, h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '取消'));
+    const dl = dialog('忽略这条提醒', f);
+  };
+  const line = (r, i) => h('li', { class: 'lv-' + r.level, hidden: i > 3 && !state.allHealth }, h('div', { class: 'what' }, h('div', { class: 'name' }, tag(...LEVEL[r.level]), h('b', { class: 'wrap' }, r.title)), h('p', { class: 'small muted wrap' }, r.why)),
+    h('div', { class: 'actions' }, r.do.map(act), h('button', { class: 'link', type: 'button', onclick: () => hide(r) }, '忽略')));
+  const paint = () => {
+    const r = d.health;
+    if (!r.at) return box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '自动体检'), h('span', { class: 'small muted' }, '面板刚启动，稍后会有结果')));
+    const n = r.found.length, more = n > 4 && h('button', { class: 'link', type: 'button', 'aria-expanded': String(!!state.allHealth), onclick: () => { state.allHealth = !state.allHealth; paint(); } }, state.allHealth ? '收起' : `展开全部 ${n} 项`);
+    box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '自动体检', n > 0 && h('span', { class: 'badge calm' }, String(n))), h('span', { class: 'actions' }, h('span', { class: 'small muted' }, cn(r.at, hm) + ' 检查'), h('button', { class: 'link', type: 'button', onclick: run('check', {}, '已重新检查') }, '重新检查'))),
+      n ? h('ul', { class: 'found' }, r.found.map(line)) : h('p', { class: 'small muted gap' }, '没有发现问题。每 5 分钟自动检查一次。'),
+      h('div', { class: 'row foot0' }, h('span', { class: 'small muted' }, r.good.length ? `正常：${r.good.join('、')}` : ''), h('span', { class: 'actions' }, r.hidden > 0 && h('button', { class: 'link', type: 'button', onclick: run('restore', {}, '已恢复全部提醒') }, `已忽略 ${r.hidden} 项，恢复`), more)));
+  };
+  paint();
+  return box;
+}
+// people and programs, told apart
+const MIX = [['people', '访客', 'k1'], ['programs', '程序', 'k2'], ['blocked', '被拦截', 'k3']];
+function visitsCard(d) {
+  const rows = d.sites.filter(x => d.visits[x.domain]).map(x => ({ domain: x.domain, ...d.visits[x.domain] })).map(r => ({ ...r, all: r.people + r.programs + r.blocked })).sort((a, b) => b.all - a.all);
+  if (!rows.length) return null;
+  const sum = k => rows.reduce((n, r) => n + r[k], 0), all = sum('all');
+  return h('section', { class: 'card mix' }, h('h2', {}, '谁在访问'), h('p', { class: 'small muted' }, '近 24 小时的请求。程序包括搜索引擎爬虫、监控和定时上报'),
+    h('div', { class: 'legend' }, MIX.map(([k, name, c]) => h('span', {}, h('i', { class: c }), name + ' ', h('b', {}, num(sum(k))), h('span', { class: 'muted' }, ` ${pct(sum(k), all)}`)))),
+    h('ul', {}, rows.map(r => h('li', {}, h('div', { class: 'row' }, h('a', { href: `#/site/${r.domain}/stats`, class: 'strong cut' }, r.domain), h('span', { class: 'small muted' }, `${num(r.uv)} 位访客，${num(r.all)} 次请求`)),
+      h('div', { class: 'parts', role: 'img', 'aria-label': MIX.map(([k, name]) => `${name} ${pct(r[k], r.all)}`).join('，') }, MIX.map(([k, name, c]) => { if (!r[k]) return null; const i = h('i', { class: c, title: `${name} ${num(r[k])} 次，${pct(r[k], r.all)}` }); i.style.flexGrow = r[k]; return i; })),
+      r.top.length > 0 && h('p', { class: 'small muted' }, '主要程序：', r.top.map((t, i) => [i > 0 && '；', h('span', { class: 'mono wrap' }, t.ua || '（空标识）'), ` ${num(t.n)} 次`]))))));
+}
+// the administrator can overrule how a request is sorted
+async function whoRules() {
+  const r = await api('visits'), area = (k, label, hint) => field(label, h('textarea', { name: k, rows: 5, spellcheck: false }, r[k].join('\n')), hint), split = v => v.split('\n').map(i => i.trim()).filter(Boolean);
+  const f = form([h('p', { class: 'small muted' }, '面板按浏览器标识和访问规律自动区分：带有程序名字的、一直请求同一个地址的、几乎全部失败的算程序。认错时在这里改，对全部域名生效，只影响统计和日志，不影响能不能访问。'),
+    area('bot', '算作程序', '一行一个：IP、网段，或浏览器标识里的一段文字'), area('human', '算作访客', '写法相同，优先于自动判断')], '保存', async v => { await api('visits', 'PUT', { bot: split(v.bot), human: split(v.human) }); dl.close(); toast('已保存，正在重新整理已有的日志'); setTimeout(() => render(true), 2500); }, h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '取消'));
+  const dl = dialog('怎么区分访客和程序', f);
+}
+const countAs = async (ip, kind) => {
+  const r = await api('visits');
+  for (const k of ['bot', 'human']) r[k] = r[k].filter(i => i !== ip);
+  r[kind].push(ip); await api('visits', 'PUT', { bot: r.bot, human: r.human });
+};
 // visitors -> machines in use -> origins, at a glance
 function hero(d) {
   const using = d.nodes.filter(n => d.sites.some(x => x.enabled && x.dns_ips.includes(n.ip))), live = using.filter(n => n.online), sites = d.sites.filter(x => x.enabled), online = d.nodes.filter(n => n.online).length;
@@ -358,9 +408,9 @@ function statRow(d) {
 }
 function pageHome(d) {
   const [a, b, c, t] = statRow(d), on = d.nodes.filter(n => n.online).length;
-  return [head('控制台总览', '所有节点和域名的运行情况', rangeSeg()), hero(d), alerts(d),
+  return [head('控制台总览', '所有节点和域名的运行情况', rangeSeg()), hero(d), alerts(d), !d.nodes.length && h('div', { class: 'note info' }, icon('sync'), h('span', {}, '换了新服务器，以前开过异地备份？', h('a', { href: '#/account', class: 'strong' }, '从节点取回备份'), '，不用重新设置。')),
     h('div', { class: 'grid g4' }, a, b, c, stat('节点与域名', 'server', `${on} / ${d.nodes.length} 在线`, `${d.sites.filter(x => x.enabled).length} 个域名启用 · 服务器错误 ${num(t.e5)} 次`, 'orange', d.series.map(r => r.e5))),
-    h('div', { class: 'stack' }, trend(d), quotaCard(d), h('section', { class: 'card flush' }, h('div', { class: 'cap row' }, h('h2', {}, '域名用量'), h('a', { href: '#/sites', class: 'strong small' }, '管理域名')),
+    h('div', { class: 'stack' }, d.nodes.length > 0 && healthCard(d), trend(d), visitsCard(d), quotaCard(d), h('section', { class: 'card flush' }, h('div', { class: 'cap row' }, h('h2', {}, '域名用量'), h('a', { href: '#/sites', class: 'strong small' }, '管理域名')),
       d.sites.length ? h('div', { class: 'scroll' }, cards(h('table', {}, h('thead', {}, h('tr', {}, ['域名', '状态'].map(x => h('th', {}, x)), ['请求量', '流量', '命中率', '服务器错误'].map(x => h('th', { class: 'n' }, x)))),
         h('tbody', {}, d.sites.map(x => h('tr', {}, h('td', {}, h('a', { href: '#/site/' + x.domain, class: 'strong' }, x.domain)), h('td', {}, x.enabled ? originTag(x) : tag('', 'x', '已停用')),
           h('td', { class: 'n' }, num(x.traffic.req)), h('td', { class: 'n' }, bytes(x.traffic.bytes)), h('td', { class: 'n' }, pct(x.traffic.hits, x.traffic.req)), h('td', { class: 'n' }, num(x.traffic.e5)))))))) : h('div', { class: 'empty' }, '还没有域名')))];
@@ -489,23 +539,26 @@ function rank(title, sub, rows, name = r => r.k, act) {
   return card(title, sub, rows.length ? h('ol', { class: 'rank' }, rows.map(r => { const b = fill(title + r.k, r.n / max * 100); return h('li', {}, h('div', { class: 'row' }, h('span', { class: 'cut', title: String(r.k) }, name(r)), h('span', { class: 'actions' }, act && act(r), h('b', {}, num(r.n)))), h('div', { class: 'bar' }, b)); })) : h('p', { class: 'small muted' }, '这段时间没有记录'));
 }
 async function siteStats(x) {
-  const r = await api(`sites/${x.domain}/stats?range=${state.sr}`), names = ['访客', '爬虫和程序'], sum = k => r.series.reduce((n, i) => n + i[k], 0);
+  const r = await api(`sites/${x.domain}/stats?range=${state.sr}&who=${state.who}`), names = ['访客', '程序'], people = state.who === 'human', own = r.rules.bot.length + r.rules.human.length, sum = k => r.series.reduce((n, i) => n + i[k], 0);
   const act = k => { const [a, b] = k.split('|'); return actText(a, r.graphs) + (b === '1' ? '（已拦截）' : '（仅记录）'); };
   return [h('div', { class: 'row bar0' }, h('p', { class: 'small muted' }, r.since ? `根据访问日志统计，从 ${cn(r.since, { ...md, ...hm })} 开始有数据，日志保留 ${r.keep_days} 天` : '还没有访问日志'), h('div', { class: 'actions' }, seg2(state.sr, { '24h': '24 小时', '7d': '7 天' }, v => { state.sr = v; render(); }, '时间范围'), h('button', { class: 'btn', onclick: () => render() }, '刷新'))),
-    h('div', { class: 'grid g4' }, stat('访客', 'user', count('uv', r.uv, num), '按 IP 和浏览器区分'), stat('网页浏览', 'pulse', count('pv', r.pv, num), '不含爬虫、图片和接口', 'violet'), stat('正在访问', 'up', count('online', r.online, num), '最近 5 分钟', 'green'), stat('拦截', 'shield', count('blocked', r.blocked, num), `另有 ${num(r.logged)} 次可疑请求仅记录`, 'orange')),
+    h('div', { class: 'row bar0' }, seg2(state.who, { human: '只看访客', all: '全部请求' }, v => { state.who = v; render(); }, '统计哪些请求'), h('p', { class: 'small muted' }, `已认出 ${num(r.bots)} 次程序请求${r.habit ? `，其中 ${num(r.habit)} 次是按访问规律认出的` : ''}。`, h('button', { class: 'link', type: 'button', onclick: () => whoRules().catch(e => toast(e.message, true)) }, own ? `识别规则（${own}）` : '识别规则'))),
+    h('div', { class: 'grid g4' }, stat('访客', 'user', count('uv', r.uv, num), '按 IP 和浏览器区分'), stat('网页浏览', 'pulse', count('pv', r.pv, num), '不含程序、图片和接口', 'violet'), stat('正在访问', 'up', count('online', r.online, num), '最近 5 分钟', 'green'), stat('拦截', 'shield', count('blocked', r.blocked, num), `另有 ${num(r.logged)} 次可疑请求仅记录`, 'orange')),
     h('div', { class: 'stack' }, h('section', { class: 'card' }, h('h2', {}, '每小时请求'), h('p', { class: 'small muted' }, '北京时间'), h('div', { class: 'legend' }, h('span', {}, h('i', { class: 'k1' }), names[0] + ' ', h('b', {}, num(sum('a')))), h('span', {}, h('i', { class: 'k2' }), names[1] + ' ', h('b', {}, num(sum('b'))))),
       r.req ? chart(r.series, 3600, 'req', names) : h('div', { class: 'empty' }, h('b', {}, '这段时间还没有访问记录'))),
-    h('div', { class: 'grid g2' }, rank('热门网页', '不含爬虫', r.pages), rank('国家和地区', '按请求数，点名称看日志', r.countries.slice(0, 15), i => [h('button', { class: 'link', onclick: () => { state.log = { minutes: state.sr === '7d' ? '10080' : '1440', cc: i.k }; location.hash = `#/site/${x.domain}/logs`; } }, cname(i.k)), h('span', { class: 'small muted' }, ` ${num(i.ips)} 个 IP${i.blocked ? `，拦截 ${num(i.blocked)}` : ''}`)]), rank('访客来源', '从哪个网站点进来', r.refs), rank('设备', '不含爬虫，按请求数', r.devices), rank('浏览器', '不含爬虫，按请求数', r.browsers),
-      rank('请求最多的 IP', '灰字是地区和出错次数', r.ips, i => [h('span', { class: 'mono' }, i.k), h('span', { class: 'small muted' }, ` ${cname(i.cc)}`), h('span', { class: 'small muted' }, `${i.bot ? ' 程序' : ''} 出错 ${num(i.bad)}`)], i => x.options.ip_deny.includes(i.k) ? h('span', { class: 'small muted' }, '已拉黑') : h('button', { class: 'link', onclick: () => banIp(x, i.k, 'ip_deny') }, '拉黑')),
-      rank('拦截与可疑请求', '按原因', r.acts, i => act(i.k)), rank('出错的网址', '不含被拦截的请求', r.errors), rank('爬虫和程序', '按浏览器标识', r.bot_uas, i => i.k || '（空）'), rank('状态码', '2 正常、3 跳转、4 访客侧错误、5 服务器错误', r.status, i => i.k + 'xx')))];
+    h('div', { class: 'grid g2' }, rank('热门网页', '不含程序', r.pages), rank('国家和地区', (people ? '只算访客' : '全部请求') + '，点名称看日志', r.countries.slice(0, 15), i => [h('button', { class: 'link', onclick: () => openLogs(x.domain, { minutes: state.sr === '7d' ? '10080' : '1440', cc: i.k, who: people ? 'human' : '' }) }, cname(i.k)), h('span', { class: 'small muted' }, ` ${num(i.ips)} 个 IP${i.blocked ? `，拦截 ${num(i.blocked)}` : ''}`)]), rank('访客来源', '从哪个网站点进来', r.refs), rank('设备', '不含程序，按请求数', r.devices), rank('浏览器', '不含程序，按请求数', r.browsers),
+      rank('请求最多的 IP', (people ? '只算访客' : '全部请求') + '，灰字是地区和出错次数', r.ips, i => [h('span', { class: 'mono' }, i.k), h('span', { class: 'small muted' }, ` ${cname(i.cc)}`), h('span', { class: 'small muted' }, `${i.bot ? ' 程序' : ''} 出错 ${num(i.bad)}`)], i => x.options.ip_deny.includes(i.k) ? h('span', { class: 'small muted' }, '已拉黑') : h('button', { class: 'link', onclick: () => banIp(x, i.k, 'ip_deny') }, '拉黑')),
+      rank('拦截与可疑请求', '按原因', r.acts, i => act(i.k)), rank('出错的网址', (people ? '只算访客，' : '') + '不含被拦截的请求', r.errors), rank('程序', '按浏览器标识，灰字是它主要请求的地址', r.bot_uas, i => [i.k || '（空标识）', h('span', { class: 'small muted' }, i.paths > 1 ? ` ${num(i.paths)} 个地址` : ` ${i.path}`)]), rank('状态码', (people ? '只算访客。' : '') + '2 正常、3 跳转、4 访客侧错误、5 服务器错误', r.status, i => i.k + 'xx')))];
 }
 const LOGCOLS = ['时间', '来源 IP', '地区', '请求', '状态', '缓存', '耗时', '大小', '处理'];
 async function siteLogs(x) {
   const codes = (await api('lists')).country.codes, q = state.log, out = h('section', { class: 'card flush' }), auto = h('input', { type: 'checkbox', checked: false }), more = h('div', { class: 'cardfoot pad' });
+  if (q.who == null) q.who = 'human';
+  const mark = (r, kind) => async e => { const b = e.currentTarget; b.disabled = true; try { await countAs(r.ip, kind); toast(kind === 'bot' ? '以后这个 IP 算作程序' : '以后这个 IP 算作访客'); b.closest('dialog').close(); setTimeout(() => out.isConnected && load(), 2500); } catch (err) { b.disabled = false; toast(err.message, true); } };
   const act = r => r.act ? tag(r.blocked ? 'bad' : 'warn', r.blocked ? 'x' : 'warn', actText(r.act, names) + (r.blocked ? '' : '（记录）')) : r.bot ? h('span', { class: 'small muted' }, '程序') : '';
   const detail = r => { const line = (k, v) => h('div', { class: 'row' }, h('span', { class: 'muted' }, k), h('span', { class: 'mono right wrap' }, v || '—'));
-    const dl = dialog('请求详情', line('时间', cn(r.ts, { ...ymd, ...hm, second: '2-digit' })), line('IP', r.ip), line('国家和地区', cname(r.cc)), line('请求', `${r.method} ${r.path}${r.query ? '?' + r.query : ''}`), line('状态码', String(r.status)), line('来源网页', r.ref), line('浏览器标识', r.ua), line('协议', r.proto), line('节点', r.node_name), line('编号', String(r.id)),
-      h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => { dl.close(); banIp(x, r.ip, 'ip_allow'); } }, '加入白名单'), h('button', { class: 'btn danger', onclick: () => { dl.close(); banIp(x, r.ip, 'ip_deny'); } }, '拉黑 IP'), h('button', { class: 'btn pri', onclick: () => dl.close() }, '关闭'))); };
+    const dl = dialog('请求详情', line('时间', cn(r.ts, { ...ymd, ...hm, second: '2-digit' })), line('IP', r.ip), line('国家和地区', cname(r.cc)), line('请求', `${r.method} ${r.path}${r.query ? '?' + r.query : ''}`), line('状态码', String(r.status)), line('来源网页', r.ref), line('浏览器标识', r.ua), line('协议', r.proto), line('节点', r.node_name), h('div', { class: 'row' }, h('span', { class: 'muted' }, '识别为'), h('span', { class: 'right' }, ['访客', '程序（按名字或你的规则）', '程序（按访问规律）'][r.bot] || '访客', ' ', h('button', { class: 'link', type: 'button', onclick: mark(r, r.bot ? 'human' : 'bot') }, r.bot ? '这个 IP 算作访客' : '这个 IP 算作程序'))), line('编号', String(r.id)),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: () => { dl.close(); banIp(x, r.ip, 'ip_allow'); } }, '加入白名单'), h('button', { class: 'btn danger', onclick: () => { dl.close(); banIp(x, r.ip, 'ip_deny'); } }, '拉黑 IP'), h('button', { class: 'btn pri', autofocus: true, onclick: () => dl.close() }, '关闭'))); };
   const get = skip => api(`sites/${x.domain}/logs?` + new URLSearchParams({ ...Object.fromEntries(Object.entries(q).filter(([, v]) => v)), skip }));
   const row = r => h('tr', {}, h('td', {}, h('button', { class: 'link', onclick: () => detail(r) }, cn(r.ts, { ...md, ...hm, second: '2-digit' }))), h('td', { class: 'mono' }, r.ip), h('td', { class: 'small' }, cname(r.cc)), h('td', { class: 'mono req', title: r.path }, `${r.method} ${r.path}${r.query ? '?' + r.query : ''}`), h('td', { class: r.status >= 500 ? 'strong e5' : r.status >= 400 ? 'strong' : '' }, String(r.status)), h('td', { class: 'small' }, r.cache || '—'), h('td', { class: 'n' }, r.ms + ' ms'), h('td', { class: 'n' }, bytes(r.bytes)), h('td', {}, act(r)));
   let skip = 0, body, turn = 0, names = {};
@@ -515,7 +568,8 @@ async function siteLogs(x) {
       const r = await get(skip = add ? skip + 100 : 0);
       if (me !== turn) return;
       names = r.graphs;
-      if (!add) { body = h('tbody', {}); out.replaceChildren(r.rows.length ? h('div', { class: 'scroll' }, h('table', { class: 'log' }, h('thead', {}, h('tr', {}, LOGCOLS.map((c, i) => h('th', { class: i === 6 || i === 7 ? 'n' : '' }, c)))), body)) : h('div', { class: 'empty' }, h('b', {}, '没有符合条件的记录'), '可以放宽时间或筛选条件'), more); }
+      const others = !add && r.other > 0 && h('div', { class: 'hiddenlog small' }, h('span', { class: 'muted' }, q.who === 'human' ? `另有 ${num(r.other)} 条程序的请求没有显示` : `另有 ${num(r.other)} 条访客的请求没有显示`), h('button', { class: 'link', type: 'button', onclick: () => { q.who = ''; bar.querySelector('[data-who]').value = ''; load(); } }, '显示全部'));
+      if (!add) { body = h('tbody', {}); out.replaceChildren(r.rows.length ? h('div', { class: 'scroll' }, h('table', { class: 'log' }, h('thead', {}, h('tr', {}, LOGCOLS.map((c, i) => h('th', { class: i === 6 || i === 7 ? 'n' : '' }, c)))), body)) : h('div', { class: 'empty' }, h('b', {}, '没有符合条件的记录'), '可以放宽时间或筛选条件'), more); if (others) out.prepend(others); }
       body.append(...r.rows.map(row));
       more.replaceChildren(h('span', { class: 'small muted' }, `已显示 ${body.childElementCount} 条`), r.more ? h('button', { class: 'btn', onclick: () => load(true) }, '再显示 100 条') : '');
     } catch (e) { toast(e.message, true); }
@@ -532,7 +586,7 @@ async function siteLogs(x) {
   const opt = (k, label, options) => field(label, h('select', { onchange: e => { q[k] = e.target.value; load(); } }, Object.entries(options).map(([v, n]) => h('option', { value: v, defaultSelected: v === (q[k] || '') }, n))));
   const text = (k, label, holder) => field(label, h('input', { value: q[k] || '', placeholder: holder, autocomplete: 'off', spellcheck: false, onchange: e => { q[k] = e.target.value.trim(); load(); } }));
   const bar = h('form', { class: 'card filters', onsubmit: e => { e.preventDefault(); document.activeElement.blur(); load(); } }, field('时间', h('select', { onchange: e => { q.minutes = e.target.value; load(); } }, Object.entries({ 15: '近 15 分钟', 60: '近 1 小时', 360: '近 6 小时', 1440: '近 24 小时', 10080: '近 7 天' }).map(([v, n]) => h('option', { value: v, defaultSelected: v === q.minutes }, n)))),
-    opt('act', '处理', { '': '全部', blocked: '已拦截', logged: '可疑，仅记录', human: '只看访客', bot: '只看程序' }), opt('cache', '缓存', { '': '全部', HIT: '命中', MISS: '未命中', EXPIRED: '已过期', BYPASS: '绕过' }), opt('method', '方法', { '': '全部', GET: 'GET', POST: 'POST', HEAD: 'HEAD', PUT: 'PUT', DELETE: 'DELETE', OPTIONS: 'OPTIONS' }), text('status', '状态码', '404 或 5xx'), text('ip', 'IP', '完整 IP'), field('国家和地区', h('select', { onchange: e => { q.cc = e.target.value; load(); } }, [['', '全部'], ...byName(codes), ['ZZ', '未知']].map(([v, n]) => h('option', { value: v, defaultSelected: v === (q.cc || '') }, n)))), text('path', '网址包含', '/wp-login'),
+    opt('act', '处理', { '': '全部', blocked: '已拦截', logged: '可疑，仅记录' }), field('来源', h('select', { 'data-who': '', onchange: e => { q.who = e.target.value; load(); } }, Object.entries({ human: '只看访客', bot: '只看程序', '': '全部' }).map(([v, n]) => h('option', { value: v, defaultSelected: v === q.who }, n)))), opt('cache', '缓存', { '': '全部', HIT: '命中', MISS: '未命中', EXPIRED: '已过期', BYPASS: '绕过' }), opt('method', '方法', { '': '全部', GET: 'GET', POST: 'POST', HEAD: 'HEAD', PUT: 'PUT', DELETE: 'DELETE', OPTIONS: 'OPTIONS' }), text('status', '状态码', '404 或 5xx'), text('ip', 'IP', '完整 IP'), field('国家和地区', h('select', { onchange: e => { q.cc = e.target.value; load(); } }, [['', '全部'], ...byName(codes), ['ZZ', '未知']].map(([v, n]) => h('option', { value: v, defaultSelected: v === (q.cc || '') }, n)))), text('path', '网址包含', '/wp-login'),
     h('div', { class: 'actions wide' }, h('label', { class: 'sw' }, auto, h('span', { class: 'small' }, '每 15 秒刷新')), h('button', { class: 'btn', type: 'button', onclick: csv }, '导出表格'), h('button', { class: 'btn pri', type: 'submit' }, '查询')));
   clearInterval(state.timer); state.timer = setInterval(() => { if (!out.isConnected) return clearInterval(state.timer); if (auto.checked && !document.hidden && !skip && !document.querySelector('dialog')) load(); }, 15000);
   out.append(h('div', { class: 'empty' }, '正在读取')); load();
@@ -995,7 +1049,7 @@ function pageAccount() {
     if (v.new !== v.again) throw new Error('两次输入的新密码不一样');
     await api('password', 'POST', { old: v.old, new: v.new }); f.reset(); toast('密码已修改，其他设备需要重新登录');
   });
-  return [head('账户与安全', '登录 7 天内有效，连续输错 5 次会锁定 15 分钟'), h('div', { class: 'grid g2 top' }, h('div', { class: 'stack' }, updateCard(), backupCard()), h('div', { class: 'stack' }, twoStepCard(), h('section', { class: 'card' }, h('h2', {}, '修改登录密码'), h('br'), f)))];
+  return [head('账户与安全', '登录 7 天内有效，连续输错 5 次会锁定 15 分钟'), h('div', { class: 'grid g2 top' }, h('div', { class: 'stack' }, updateCard(), backupCard(), offsiteCard()), h('div', { class: 'stack' }, twoStepCard(), h('section', { class: 'card' }, h('h2', {}, '修改登录密码'), h('br'), f)))];
 }
 const passInput = () => h('input', { name: 'password', type: 'password', required: true, autocomplete: 'current-password' });
 const codeInput = required => h('input', { name: 'code', required, inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 12, spellcheck: false, placeholder: '6 位数字' });
@@ -1031,13 +1085,56 @@ function twoStepCard() {
   paint('', h('div', { class: 'sk line' })); load();
   return box;
 }
+// sealed copies of the backup on the nodes, which only the recovery code opens
+const recovery = (name = 'code') => h('input', { name, required: true, autocomplete: 'off', spellcheck: false, autocapitalize: 'characters', maxLength: 40, placeholder: 'XXXXX-XXXXX-XXXXX-XXXXX-XXXXX' });
+const restored = r => { toast(`已恢复 ${r.sites} 个域名、${r.nodes} 个节点` + (r.cf ? '。故障切换已暂停，需要时重新打开' : '')); state.data = null; render(true); };
+const OSTATE = { ok: ['good', 'ok', '已存最新一份'], wait: ['', 'wait', '等待下载'], old: ['warn', 'warn', '节点程序要更新到 1.8.0'], offline: ['bad', 'x', '离线'], error: ['bad', 'x', '没有存成'], here: ['', 'server', '和面板同一台，不存'] };
+function offsiteCard() {
+  const box = h('section', { class: 'card', id: 'offsite' }), p = t => h('p', { class: 'small muted' }, t), btn = (t, onclick, c = '') => h('button', { class: 'btn ' + c, type: 'button', onclick }, t);
+  const paint = (mark, ...kids) => box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '异地备份'), mark), h('div', { class: 'body' }, ...kids));
+  const tryTo = fn => async e => { const b = e.currentTarget; b.disabled = true; try { await fn(); } catch (err) { toast(err.message, true); } b.disabled = false; };
+  let timer;
+  const show = code => {
+    const text = `自建 CDN 面板（${location.host}）异地备份恢复码\n\n${code}\n\n面板服务器坏了以后，用它打开节点上的加密备份。`;
+    paint(tag('warn', 'wait', '请保存恢复码'), h('div', { class: 'note' }, icon('warn'), h('span', {}, h('b', {}, '把恢复码存到面板以外的地方。'), '面板服务器坏了以后，只有它能打开节点上的备份。丢了就打不开，也没有别的办法。')), h('div', { class: 'code mono big' }, code),
+      h('div', { class: 'actions' }, btn('复制', () => copy(code)), btn('存成文件', () => { const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' })); h('a', { href: url, download: 'cdn-恢复码.txt' }).click(); setTimeout(() => URL.revokeObjectURL(url), 5000); }), btn('我已保存', tryTo(async () => { await api('offsite/saved', 'POST'); load(); }), 'pri')));
+  };
+  const start = (title, text) => askPass(title, text, '生成恢复码', async v => show((await api('offsite/start', 'POST', v)).code));
+  const load = async () => {
+    clearTimeout(timer);
+    let r;
+    try { r = await api('offsite'); } catch (e) { return paint('', p(e.message)); }
+    if (r.find || r.empty && !r.on) return seek(r);
+    if (!r.on) return paint(tag('', 'x', '没有开启'), p('备份和面板在同一台服务器上，服务器坏了备份也会丢。开启后，每天的备份会加密存到各个节点，保留最近 7 天。节点只有加密后的文件，看不到里面的内容。'),
+      h('div', { class: 'actions' }, btn('开启异地备份', () => start('开启异地备份', '会生成一个恢复码，用来加密备份。请准备好存放它的地方，例如密码管理器。'), 'pri')));
+    paint(r.saved ? tag('good', 'ok', '已开启') : tag('warn', 'warn', '恢复码还没保存'), r.error && h('div', { class: 'note bad' }, icon('warn'), h('span', {}, r.error)),
+      !r.saved && h('div', { class: 'note' }, icon('warn'), h('span', {}, '还没有确认保存恢复码。没有它，节点上的备份打不开。')),
+      p(r.last ? `最新一份是 ${cn(r.last.at, { ...md, ...hm })} 加密的，${bytes(r.last.size)}。每台节点保留最近 7 天，每天一份。` : '正在准备第一份备份。'),
+      r.nodes.length ? h('ul', { class: 'files' }, r.nodes.map(n => h('li', {}, h('div', { class: 'row' }, h('span', {}, h('b', {}, n.name), n.count > 0 && h('span', { class: 'small muted' }, ` 共 ${n.count} 份`)), tag(...OSTATE[n.state])), n.error && h('p', { class: 'small muted wrap' }, n.error)))) : p('还没有节点。'),
+      h('div', { class: 'actions' }, btn('关闭', () => confirmBox('关闭异地备份？', '以后的备份只存在面板服务器上。节点上已有的副本会留着，用现在的恢复码还能打开。', '关闭', async () => { await api('offsite', 'DELETE'); }), 'danger'),
+        btn('换一个恢复码', () => start('换一个恢复码？', '以后的备份用新的恢复码加密。节点上以前的备份仍要用旧的恢复码打开，请先不要丢掉。')),
+        btn('查看恢复码', () => askPass('查看恢复码', '请确认旁边没有别人。', '查看', async v => show((await api('offsite/code', 'POST', v)).code)), r.saved ? '' : 'pri')));
+    if (r.nodes.some(n => n.state === 'wait')) timer = setTimeout(() => box.isConnected && !document.querySelector('dialog') && load(), 10000);
+  };
+  // a new, empty panel in place of a lost one
+  const seek = r => {
+    const f = r.find;
+    if (!f) return paint('', p('换了新服务器？如果原来的面板开过异地备份，可以从节点取回。先把面板域名指向这台服务器，节点就会自动找过来。'), h('div', { class: 'actions' }, btn('从节点取回备份', tryTo(async () => { await api('offsite/find', 'POST'); load(); }), 'pri')));
+    paint(tag('warn', 'wait', '正在等节点'), p(`节点每 20 秒联系一次面板，连上后会把手里最新的一份交过来。${cn(f.until, hm)} 前有效。`),
+      f.got.length ? h('ul', { class: 'files' }, f.got.map(b => h('li', {}, h('div', { class: 'row' }, h('span', {}, h('b', { class: 'mono' }, when(b.name)), h('span', { class: 'small muted wrap' }, ` ${bytes(b.size)}，来自 ${b.from.join('、')}`)), btn('恢复', () => askPass('用这份备份恢复？', '域名、节点、规则、证书和各项设置会回到备份时的样子。节点不用重新安装。这里填现在这个面板的登录密码。', '恢复', async v => restored(await api('backup/restore', 'POST', { ...v, found: b.id })), false, field('恢复码', recovery(), '开启异地备份时保存的 25 位恢复码')), 'pri'))))) : p('还没有节点交来备份。如果一直没有，请检查面板域名是不是已经指向这台服务器。'),
+      h('div', { class: 'actions' }, btn('重新开始', tryTo(async () => { await api('offsite/find', 'POST'); load(); }))));
+    timer = setTimeout(() => box.isConnected && load(), 5000);
+  };
+  const when = n => `${n.slice(0, 4)}-${n.slice(4, 6)}-${n.slice(6, 8)} ${n.slice(9, 11)}:${n.slice(11, 13)}`;
+  paint('', h('div', { class: 'sk line' })); load();
+  return box;
+}
 // one backup a day, kept on the server that runs the panel
 const BKIND = { auto: '自动', hand: '手动', before: '恢复前' };
 function backupCard() {
   const box = h('section', { class: 'card' });
   const paint = (...kids) => box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '备份与恢复'), h('span', { class: 'small muted' }, '每天自动备份')), h('div', { class: 'body' }, ...kids));
   const when = b => cn(b.at, { ...md, ...hm });
-  const restored = r => { toast(`已恢复 ${r.sites} 个域名、${r.nodes} 个节点` + (r.cf ? '。故障切换已暂停，需要时重新打开' : '')); state.data = null; render(true); };
   const warn = '备份之后新增的域名和节点会被移除，设置回到备份时的样子。登录密码不变。恢复前会先把现在的设置另存一份。';
   const save = b => askPass('下载备份', '文件里有证书私钥、节点凭据和令牌，请放在安全的地方，不要发给别人。', '下载', async v => {
     let r;
@@ -1047,12 +1144,13 @@ function backupCard() {
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
   });
   const upload = () => {
-    const file = h('input', { type: 'file', accept: '.gz,application/gzip', required: true });
+    const file = h('input', { type: 'file', accept: '.gz,.cdnbak,application/gzip', required: true, onchange: () => { const on = /\.cdnbak$/i.test(file.files[0]?.name || ''); code.hidden = !on; code.querySelector('input').disabled = !on; } }), code = field('恢复码', recovery(), '从节点上取来的加密备份要用它打开');
+    code.hidden = true; code.querySelector('input').disabled = true;
     askPass('用文件恢复', warn, '恢复', async v => {
       if (file.files[0].size > 6 << 20) throw new Error('文件太大，不是面板的备份');
       const data = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = () => no(new Error('读不了这个文件')); r.readAsDataURL(file.files[0]); });
       restored(await api('backup/restore', 'POST', { ...v, data }));
-    }, true, field('备份文件', file, '以前下载的 .json.gz 文件'));
+    }, true, field('备份文件', file, '以前下载的 .json.gz 文件，或节点上的 .cdnbak 文件'), code);
   };
   const load = async () => {
     let r;
@@ -1060,7 +1158,7 @@ function backupCard() {
     const now = h('button', { class: 'btn', type: 'button', onclick: async () => { now.disabled = true; now.classList.add('busy'); try { await api('backup', 'POST'); toast('已备份'); } catch (e) { toast(e.message, true); } load(); } }, '立即备份');
     const row = b => h('li', {}, h('div', { class: 'row' }, h('span', {}, h('b', {}, when(b)), h('span', { class: 'small muted' }, ` ${BKIND[b.kind]} · ${bytes(b.size)}`)), h('span', { class: 'actions' }, h('button', { class: 'link', type: 'button', onclick: () => save(b) }, '下载'),
       h('button', { class: 'link', type: 'button', onclick: () => askPass(`恢复到 ${when(b)}？`, warn, '恢复', async v => restored(await api('backup/restore', 'POST', { ...v, name: b.name })), true) }, '恢复'), h('button', { class: 'link danger', type: 'button', onclick: () => confirmBox('删除这份备份？', `${when(b)} 的备份会从面板服务器上删除，不能找回。`, '删除', () => api('backup/' + b.name, 'DELETE')) }, '删除'))));
-    paint(r.error && h('div', { class: 'note bad' }, icon('warn'), h('span', {}, r.error)), h('p', { class: 'small muted' }, `包含域名、节点、规则、证书和各项设置，不含访问统计。保留最近 ${r.keep.auto} 份自动备份。备份和面板在同一台服务器上，建议偶尔下载一份。`),
+    paint(r.error && h('div', { class: 'note bad' }, icon('warn'), h('span', {}, r.error)), h('p', { class: 'small muted' }, `包含域名、节点、规则、证书和各项设置，不含访问统计。保留最近 ${r.keep.auto} 份自动备份。`),
       r.files.length ? h('ul', { class: 'files' }, r.files.slice(0, 5).map(row)) : h('p', { class: 'small muted' }, '还没有备份'), r.files.length > 5 && fold('backups', `更早的 ${r.files.length - 5} 份`, h('ul', { class: 'files' }, r.files.slice(5).map(row))),
       h('div', { class: 'actions' }, h('button', { class: 'btn', type: 'button', onclick: upload }, '用文件恢复'), now));
   };
@@ -1203,7 +1301,7 @@ async function pageCerts(arg) {
 }
 
 // ---------- shell ----------
-const state = { folds: new Set(), find: {}, at: 0, view: '', sr: '24h', log: { minutes: '60' }, range: '24h', metric: 'bytes', table: false, data: null, key: '' };
+const state = { folds: new Set(), find: {}, at: 0, view: '', sr: '24h', who: 'human', log: { minutes: '60' }, range: '24h', metric: 'bytes', table: false, data: null, key: '' };
 const NAV = [['home', 'grid', '总览'], ['sites', 'globe', '我的域名'], ['nodes', 'server', '自建节点'], ['certs', 'cert', '证书'], ['guard', 'shield', '防护规则'], ['help', 'book', '使用教程'], ['events', 'list', '操作记录'], ['account', 'lock', '账户安全']];
 let seq = 0;
 function route() { const [, page = 'home', arg, tab = ''] = location.hash.split('/'); return { page: page || 'home', arg: arg && decodeURIComponent(arg), tab }; }

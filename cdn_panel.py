@@ -27,10 +27,13 @@ import cdn_certs
 import cdn_cf
 import cdn_common as c
 import cdn_graph
+import cdn_health
 import cdn_lists
+import cdn_offsite
 import cdn_probe
 import cdn_rules as rules
 import cdn_totp
+import cdn_visits
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.environ.get("CDN_DB", "/var/lib/cdn-panel/panel.db")
@@ -57,9 +60,6 @@ OPTION_NAMES = {
 # day_gb: what one machine may send out per day, None = worked out from its monthly allowance; month: stop before the allowance is gone
 GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
 KEEP_LOGS, MAX_LOGS = 7 * 86400, 500_000
-BOT = re.compile(r"bot|spider|crawl|slurp|curl|wget|python|go-http|java/|okhttp|scan|httpclient|headless|axios|node-fetch|php|ruby|jetpack|wordpress|monitor|check|probe|feed|"
-                 r"^-?$|^mozilla/5\.0$", re.I)
-NOT_PAGE = re.compile(r"\.(" + c.STATIC_EXT.strip("()") + r"|map|json|xml|txt|mp4|mp3|pdf|zip)$|^/(api|wp-json|xmlrpc\.php|wp-cron\.php|wp-admin/admin-ajax\.php)", re.I)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
@@ -153,6 +153,16 @@ class Store:
     def run(self, sql, *args):
         with LOCK:
             return self.db.execute(sql, args)
+
+    def many(self, sql, rows):
+        with LOCK:
+            self.db.execute("BEGIN")
+            try:
+                self.db.executemany(sql, rows)
+                self.db.execute("COMMIT")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
 
     def get(self, key, default=None):
         row = self.one("SELECT value FROM settings WHERE key=?", key)
@@ -470,8 +480,10 @@ class Panel:
         self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
         self.lists, self.certs, self.graphs = cdn_lists.Lists(store), cdn_certs.Certs(self, ApiError), cdn_graph.Graphs(self, ApiError)
         self.lists.asked = lambda: self.graphs.wants()[1]
+        self.visits, self.url = cdn_visits.Visits(store), lambda: PUBLIC_URL
         store.country = lambda ip: self.lists.country.find(ip)
         self.cf, self.backup, self.totp_new = cdn_cf.Failover(self), cdn_backup.Backup(self, LOCK), None
+        self.offsite, self.health = cdn_offsite.Offsite(self), cdn_health.Health(self)
 
     # login
     def confirm(self, ip, password):
@@ -920,6 +932,8 @@ class Panel:
         resp = {"version": self.s.get("version", "0"), "sites": [{k: s[k] for k in SITE_FIELDS} for s in sites],
                 "acme_proxy": None if node["is_primary"] else primary["ip"], "guard": self.guard_for(node),
                 "lists": self.lists.for_node(need[0] or any(s["options"]["geo_mode"] != "off" for s in sites), bool(need[1]))}
+        if copy := self.offsite.for_node(node, body.get("stats") or {}):
+            resp["backup"] = copy
         if update := self._update(node, body):
             resp["update"] = update
         self._job_results(node, body.get("jobs") or {})
@@ -966,9 +980,9 @@ class Panel:
                 if domain not in known or not now() - KEEP_LOGS < ts < now() + 3600:
                     continue
                 path, ua = str(path)[:400], str(ua)[:300]
-                page = method == "GET" and status < 400 and status != 101 and not NOT_PAGE.search(path)
+                page = method == "GET" and status < 400 and status != 101 and not cdn_visits.NOT_PAGE.search(path)
                 out.append((ts, node_id, domain, str(ip)[:45], str(method)[:10], path, str(query)[:400], status, max(0, int(size)), max(0, int(ms)),
-                            str(cache)[:12], str(ref)[:300], ua, str(act)[:20], int(bool(blocked)), str(proto)[:10], int(bool(BOT.search(ua))), int(page)))
+                            str(cache)[:12], str(ref)[:300], ua, str(act)[:20], int(bool(blocked)), str(proto)[:10], self.visits.sort(domain, str(ip)[:45], ua), int(page)))
             except (TypeError, ValueError):
                 continue
         self.s.db.executemany("INSERT INTO requests(ts,node,domain,ip,method,path,query,status,bytes,ms,cache,ref,ua,act,blocked,proto,bot,page) "
@@ -1217,7 +1231,7 @@ class Panel:
                           "cert_start": next((n["certs"][d].get("start") for n in nodes if d in n["certs"]), 0),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
-        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(),
+        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "visits": self.visits.view, "health": self.health.result,
                 "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
@@ -1254,35 +1268,39 @@ class Panel:
             else:
                 where, args = where + ["status=?"], args + [c.clean_int(q["status"], 100, 999, "状态码")]
         if q.get("act") in ("blocked", "logged", "bot", "human"):
-            where.append({"blocked": "blocked=1", "logged": "act<>'' AND blocked=0", "bot": "bot=1", "human": "bot=0"}[q["act"]])
+            where.append({"blocked": "blocked=1", "logged": "act<>'' AND blocked=0", "bot": "bot>0", "human": "bot=0"}[q["act"]])
+        who = q.get("who") if q.get("who") in ("bot", "human") else ""
+        only = {"bot": " AND bot>0", "human": " AND bot=0"}.get(who, "")
         skip = c.clean_int(q.get("skip", 0), 0, 100000, "页数")
         with self.s.reader() as read:
-            rows = read(f"SELECT *, cc(ip) cc, (SELECT name FROM nodes WHERE nodes.id=requests.node) node_name FROM requests WHERE {' AND '.join(where)} "
+            other = read(f"SELECT count(*) n FROM requests WHERE {' AND '.join(where)} AND {'bot>0' if who == 'human' else 'bot=0'}", *args)[0]["n"] if who and not skip else 0
+            rows = read(f"SELECT *, cc(ip) cc, (SELECT name FROM nodes WHERE nodes.id=requests.node) node_name FROM requests WHERE {' AND '.join(where)}{only} "
                         "ORDER BY ts DESC, id DESC LIMIT 101 OFFSET ?", *args, skip)
-        return {"rows": [{k: v for k, v in r.items() if k not in ("domain", "page", "node")} for r in rows[:100]], "more": len(rows) > 100, "graphs": self.graphs.names()}
+        return {"rows": [{k: v for k, v in r.items() if k not in ("domain", "page", "node")} for r in rows[:100]], "more": len(rows) > 100, "other": other, "graphs": self.graphs.names()}
 
-    def stats(self, domain, span):
-        """Visitors, popular pages and refused requests, from the request log."""
+    def stats(self, domain, span, who="all"):
+        """Visitors, popular pages and refused requests, from the request log. `who`: the lists that fit both may leave programs out."""
         hours = {"24h": 24, "7d": 168}.get(span)
         if not hours:
             raise ApiError(400, "时间范围不对")
         self.site(domain)
         start = now() // 3600 * 3600 - (hours - 1) * 3600
         base, args = "FROM requests WHERE domain=? AND ts>=?", (domain, start)
+        some = "NOT bot" if who == "human" else "1"
         with self.s.reader() as read:
             total = read("SELECT count(*) req, coalesce(sum(bytes),0) bytes, coalesce(sum(blocked),0) blocked, coalesce(sum(act<>'' AND blocked=0),0) logged, "
-                         f"coalesce(sum(bot),0) bots, coalesce(sum(page AND NOT bot),0) pv, count(DISTINCT CASE WHEN page AND NOT bot THEN ip||ua END) uv, min(ts) since {base}", *args)[0]
+                         f"coalesce(sum(bot>0),0) bots, coalesce(sum(bot=2),0) habit, coalesce(sum(page AND NOT bot),0) pv, count(DISTINCT CASE WHEN page AND NOT bot THEN ip||ua END) uv, min(ts) since {base}", *args)[0]
             online = read(f"SELECT count(DISTINCT ip||ua) n {base} AND NOT bot AND status<400", domain, now() - 300)[0]["n"]
-            hourly = {r["t"]: r for r in read(f"SELECT cast(ts/3600 AS INT)*3600 t, sum(NOT bot) a, sum(bot) b {base} GROUP BY t", *args)}
+            hourly = {r["t"]: r for r in read(f"SELECT cast(ts/3600 AS INT)*3600 t, sum(NOT bot) a, sum(bot>0) b {base} GROUP BY t", *args)}
             top = lambda key, cond, n=10, extra="": read(f"SELECT {key} k, count(*) n, count(DISTINCT ip) ips{extra} {base} AND {cond} GROUP BY k ORDER BY n DESC, k LIMIT {n}", *args)
             agents = read(f"SELECT ua, count(*) n, count(DISTINCT ip) ips {base} AND NOT bot GROUP BY ua ORDER BY n DESC LIMIT 5000", *args)
             refs = read(f"SELECT ref, count(*) n {base} AND page AND NOT bot GROUP BY ref ORDER BY n DESC LIMIT 5000", *args)
             out = {**total, "online": online, "hours": hours, "series": [hourly.get(t) or {"t": t, "a": 0, "b": 0} for t in range(start, now() + 1, 3600)],
-                   "pages": top("path", "page AND NOT bot"), "errors": top("status||' '||path", "status>=400 AND blocked=0"),
-                   "ips": top("ip", "1", 15, ", cc(ip) cc, sum(blocked) blocked, sum(status>=400) bad, max(ua) ua, max(bot) bot"),
-                   "countries": read(f"SELECT cc(ip) k, sum(n) n, count(*) ips, sum(blocked) blocked FROM (SELECT ip, count(*) n, sum(blocked) blocked {base} GROUP BY ip) GROUP BY k ORDER BY n DESC, k LIMIT 300", *args),
+                   "pages": top("path", "page AND NOT bot"), "errors": top("status||' '||path", f"status>=400 AND blocked=0 AND {some}"),
+                   "ips": top("ip", some, 15, ", cc(ip) cc, sum(blocked) blocked, sum(status>=400) bad, max(ua) ua, max(bot) bot"),
+                   "countries": read(f"SELECT cc(ip) k, sum(n) n, count(*) ips, sum(blocked) blocked FROM (SELECT ip, count(*) n, sum(blocked) blocked {base} AND {some} GROUP BY ip) GROUP BY k ORDER BY n DESC, k LIMIT 300", *args),
                    "acts": top("act||CASE WHEN blocked THEN '|1' ELSE '|0' END", "act<>''"),
-                   "bot_uas": top("ua", "bot"), "status": top("status/100", "1")}
+                   "bot_uas": top("ua", "bot", 10, ", max(bot) bot, min(path) path, count(DISTINCT path) paths"), "status": top("status/100", some)}
         browsers, devices, sources = {}, {}, {}
         for r in agents:
             u = r["ua"]
@@ -1296,7 +1314,7 @@ class Panel:
             if host != re.sub(r"^www\.", "", domain):
                 sources[host or "直接访问"] = sources.get(host or "直接访问", 0) + r["n"]
         rank = lambda d: [{"k": k, "n": n} for k, n in sorted(d.items(), key=lambda x: -x[1])[:10]]
-        return {**out, "browsers": rank(browsers), "devices": rank(devices), "refs": rank(sources), "now": now(), "keep_days": KEEP_LOGS // 86400, "graphs": self.graphs.names()}
+        return {**out, "browsers": rank(browsers), "devices": rank(devices), "refs": rank(sources), "now": now(), "keep_days": KEEP_LOGS // 86400, "who": who, "rules": self.visits.conf(), "graphs": self.graphs.names()}
 
 
 # ---------- HTTP ----------
@@ -1404,8 +1422,23 @@ class Handler(BaseHTTPRequestHandler):
             token = auth[7:] if auth.startswith("Bearer ") else ""
             if not token or not p.s.one("SELECT 1 FROM nodes WHERE token_hash=?", sha(token)):
                 self.close_connection = True
+                if wanted := p.offsite.wanted():  # perhaps a node of the panel that was here before
+                    return self.send(401, {"error": "节点凭证无效", "want_backup": wanted})
                 raise ApiError(401, "节点凭证无效")
             return self.send(200, p.sync(token, self.body(8 << 20)))
+        if path == "/api/node/rescue" and method == "POST":
+            if not p.offsite.wanted():
+                self.close_connection = True
+                raise ApiError(404, "页面不存在")
+            p.offsite.give(self.body(8 << 20), self.ip())
+            return self.send(200, {"ok": True})
+        if path == "/api/node/backup" and method == "GET":
+            auth, data = self.headers.get("Authorization", ""), p.offsite.file()
+            if not auth.startswith("Bearer ") or not p.s.one("SELECT 1 FROM nodes WHERE token_hash=?", sha(auth[7:])):
+                raise ApiError(401, "节点凭证无效")
+            if not data:
+                raise ApiError(404, "还没有备份")
+            return self.send(200, data, "application/octet-stream")
         if path in ("/api/node/list/country", "/api/node/list/bad") and method == "GET":
             auth, data = self.headers.get("Authorization", ""), p.lists.packed.get(path.rsplit("/", 1)[1])
             if not auth.startswith("Bearer ") or not p.s.one("SELECT 1 FROM nodes WHERE token_hash=?", sha(auth[7:])):
@@ -1491,6 +1524,7 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "backup"):
                 p.backup.make("hand")
                 p.s.event(actor, "手动备份")
+                p.offsite.refresh()
             case ("POST", "backup", "file"):
                 p.confirm(self.ip(), data.get("password"))
                 content = p.backup.read(data.get("name"))
@@ -1500,11 +1534,49 @@ class Handler(BaseHTTPRequestHandler):
                 p.confirm(self.ip(), data.get("password"))
                 if data.get("name"):
                     return self.send(200, p.backup.restore(p.backup.read(data["name"]), actor, trusted=True))
+                if data.get("found"):
+                    done = p.backup.restore(cdn_offsite.unseal(p.offsite.take(data["found"]), data.get("code")), actor, trusted=True)
+                    p.offsite.call = None
+                    p.offsite.noted()
+                    return self.send(200, done)
                 try:
                     content = base64.b64decode(str(data.get("data") or ""), validate=True)
                 except ValueError:
                     raise ApiError(400, "文件没有完整上传，请再试一次") from None
+                if cdn_offsite.sealed(content):  # only someone with the code can have made it
+                    done = p.backup.restore(cdn_offsite.unseal(content, data.get("code")), actor, trusted=True)
+                    p.offsite.noted()
+                    return self.send(200, done)
                 return self.send(200, p.backup.restore(content, actor))
+            case ("GET", "offsite"):
+                return self.send(200, p.offsite.view())
+            case ("POST", "offsite", "start"):
+                p.confirm(self.ip(), data.get("password"))
+                return self.send(200, {"code": p.offsite.start(actor)})
+            case ("POST", "offsite", "code"):
+                p.confirm(self.ip(), data.get("password"))
+                p.s.event(actor, "查看异地备份的恢复码")
+                return self.send(200, {"code": p.offsite.conf()["code"]})
+            case ("POST", "offsite", "saved"):
+                p.offsite.noted()
+            case ("POST", "offsite", "find"):
+                p.offsite.find()
+            case ("DELETE", "offsite"):
+                p.offsite.stop(actor)
+            case ("GET", "health"):
+                return self.send(200, p.health.result if p.health.result["at"] else p.health.look())
+            case ("POST", "health", "check"):
+                return self.send(200, p.health.look())
+            case ("POST", "health", "ignore"):
+                p.health.ignore(data.get("keys"), data.get("days", 0), actor)
+                return self.send(200, p.health.result)
+            case ("POST", "health", "restore"):
+                p.health.restore(actor)
+                return self.send(200, p.health.result)
+            case ("GET", "visits"):
+                return self.send(200, p.visits.conf())
+            case ("PUT", "visits"):
+                p.visits.save(data, actor)
             case ("DELETE", "backup", name):
                 p.backup.delete(name, actor)
             case ("GET", "cf"):
@@ -1540,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
             case ("GET", "sites", domain, "logs"):
                 return self.send(200, p.logs(domain, {k: v[0] for k, v in query.items()}))
             case ("GET", "sites", domain, "stats"):
-                return self.send(200, p.stats(domain, query.get("range", ["24h"])[0]))
+                return self.send(200, p.stats(domain, query.get("range", ["24h"])[0], query.get("who", ["all"])[0]))
             case ("GET", "sites", domain, "jobs"):
                 return self.send(200, p.jobs(domain))
             case ("POST", "sites", domain, "jobs"):
@@ -1646,6 +1718,7 @@ def serve():
     Handler.panel.probe.start()
     Handler.panel.backup.start()
     Handler.panel.lists.start()
+    Handler.panel.health.start()
     Handler.panel.cf.start()
     host, port = LISTEN.rsplit(":", 1)
     ThreadingHTTPServer.request_queue_size = 64
@@ -1668,7 +1741,7 @@ cdnctl node-primary <编号>
 cdnctl node-update [编号]         更新全部节点或一台节点的程序
 cdnctl probe <探针网址|off>       从探针读取每台机器的剩余流量
 cdnctl backup [文件|-]            备份域名、节点、证书和设置（- 表示写到标准输出）
-cdnctl restore <文件|->           恢复备份，恢复前会自动备份现在的设置
+cdnctl restore <文件|->           恢复备份（也可以是节点上的 .cdnbak 文件），恢复前会自动备份现在的设置
 cdnctl totp-off                   关闭两步验证（手机丢失时用）"""
 
 
@@ -1756,6 +1829,8 @@ def cli(args):
             else:
                 with open(path, "rb") as f:
                     content = f.read(cdn_backup.PACKED + 1)
+            if cdn_offsite.sealed(content):
+                content = cdn_offsite.unseal(content, input("异地备份的恢复码：") if path != "-" else "")
             done = p.backup.restore(content, actor, trusted=True)
             print(f"已恢复 {done['sites']} 个域名、{done['nodes']} 个节点。恢复前的设置存为 {done['saved']}" + ("。故障切换已暂停，需要时在面板里重新打开" if done["cf"] else ""))
         case ["totp-off"]:

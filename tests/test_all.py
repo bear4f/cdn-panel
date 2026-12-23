@@ -28,7 +28,7 @@ def use(root):
     A.LOG, A.LIVE = r + "/var/log/nginx/cdn-stats.log", r + "/etc/letsencrypt/live"
     A.NGINX_CONF, A.CATCH_ALL = r + "/etc/nginx/nginx.conf", A.SITES + "/cdn-0-catch-all.conf"
     A.LISTS, A.PAGES = r + "/etc/nginx/cdn-lists", r + "/etc/nginx/cdn-pages"
-    A.NODE, A.UPDATE = r + "/opt/cdn-node", r + "/var/lib/cdn-node/update"
+    A.NODE, A.UPDATE, A.BACKUP = r + "/opt/cdn-node", r + "/var/lib/cdn-node/update", r + "/var/lib/cdn-node/backup"
     os.makedirs(A.SITES, exist_ok=True); os.makedirs(r + "/var/log/nginx", exist_ok=True)
 
 SITE = {"domain": "a.example.com", "origin_host": "198.51.100.5", "origin_port": 8080, "cache_profile": "wordpress"}
@@ -360,6 +360,126 @@ class Test(unittest.TestCase):
         self.assertEqual((d["req"], d["uv"], d["pv"], d["blocked"], d["logged"], d["bots"]), (9, 2, 3, 3, 1, 2))
         self.assertEqual({x["k"]: x["n"] for x in d["devices"]}, {"电脑": 6, "手机": 1}); self.assertEqual({x["k"]: x["n"] for x in d["refs"]}, {"直接访问": 2, "google.com": 1})
         self.panel.delete_site("a.example.com", "t"); self.assertEqual(self.store.one("SELECT count(*) n FROM requests")["n"], 0)
+
+    def add(self, n, ago=600, domain="a.example.com", ip="203.0.113.5", ua="Mozilla/5.0 (Windows NT 10.0) Chrome/120", path="/", status=200, size=100, page=None, act="", blocked=0, ms=50, cache="", every=1):
+        t = int(time.time() - ago)
+        self.store.many("INSERT INTO requests(ts,node,domain,ip,method,path,query,status,bytes,ms,cache,ref,ua,act,blocked,proto,bot,page) VALUES(?,1,?,?,'GET',?,'',?,?,?,?,'',?,?,?,'',0,?)",
+                        [(t + i * every / 100, domain, ip, path.replace("#", str(i)), status, size, ms, cache, ua, act, blocked, int(status < 400 and path == "/") if page is None else page) for i in range(n)])
+
+    def test_visitors_and_programs(self):
+        V, ck, d = P.cdn_visits, self.login(), "a.example.com"
+        self.panel.save_site(SITE, "t")
+        tell = V.judge({"bot": [], "human": []})
+        for ua in ("node", "node-fetch/1.0", "Go-http-client/2.0", "curl/8", "", "-", "Mozilla/5.0", "python-requests/2", "okhttp/4", "Googlebot/2.1", "Mozilla/5.0 (compatible; bingbot/2.0)", "Uptime-Kuma/1", "undici", "got (https://github.com/sindresorhus/got)"):
+            self.assertEqual(tell("203.0.113.5", ua), 1, ua)
+        for ua in ("Mozilla/5.0 (Linux; Android 10; CUBOT_X18) Chrome/120 Mobile", "Infuse-Direct/7.6", "Emby/2.0 CFNetwork/1410 Darwin/22", "VLC/3.0", "Mozilla/5.0 (X11; Linux) Firefox/120", "Forgotten Browser"):
+            self.assertEqual(tell("203.0.113.5", ua), 0, ua)
+        # history is sorted as well: by name, and by what a program does over and over
+        self.add(40, ip="203.0.113.1", ua="node", path="/api/check-in"); self.add(40, ip="203.0.113.2", ua="Reporter/1", path="/api/report"); self.add(120, ip="203.0.113.3", path="/gone", status=404)
+        self.add(40, ip="203.0.113.4", ua="Player/1", path="/video.mkv", size=900000); self.add(40, ip="203.0.113.5", path="/api/poll"); self.add(2, ip="203.0.113.5"); self.add(40, ip="203.0.113.6", ua="App/1", path="/item/#", page=0)
+        self.add(40, ip="203.0.113.7", ua="Old/1", path="/api/report", ago=3 * 86400)
+        self.panel.visits.tick()
+        kinds = lambda: {r["ip"][-1]: r["bot"] for r in self.store.all("SELECT ip, max(bot) bot FROM requests GROUP BY ip HAVING min(bot)=max(bot)")}
+        self.assertEqual(kinds(), {"1": 1, "2": 2, "3": 2, "4": 0, "5": 0, "6": 0, "7": 2})
+        self.assertEqual(self.panel.visits.tick(), 0)  # nothing left to change
+        self.assertEqual(self.panel.visits.sort(d, "203.0.113.2", "Reporter/1"), 2); self.assertEqual(self.panel.visits.sort(d, "203.0.113.9", "Reporter/1"), 0)
+        v = self.req("GET", "/api/overview", cookie=ck)[1]["visits"][d]
+        self.assertEqual((v["people"], v["programs"], v["uv"], [x["n"] for x in v["top"]]), (122, 200, 1, [120, 40, 40]))
+        get = lambda q: self.req("GET", f"/api/sites/{d}/{q}", cookie=ck)[1]
+        r = get("logs?minutes=1440&who=human"); self.assertEqual(({x["ip"][-1] for x in r["rows"]}, r["other"]), ({"4", "5", "6"}, 200)); self.assertEqual(get("logs?minutes=1440&who=bot")["other"], 122)
+        self.assertEqual(get("logs?minutes=1440")["other"], 0)
+        a, b = get("stats?who=all"), get("stats?who=human"); self.assertEqual((a["bots"], a["habit"], b["bots"]), (200, 160, 200))
+        self.assertEqual((a["errors"][0]["n"], b["errors"], len(a["ips"]), len(b["ips"])), (120, [], 6, 3)); self.assertEqual(sum(x["b"] for x in a["series"]), 200)
+        # the administrator knows better
+        for bad in ({"bot": ["ab"]}, {"bot": ["1.2.3.999"]}, {"bot": "x"}, {"bot": ["same"], "human": ["Same"]}, {"bot": ["x" * 200]}, {"bot": [f"word{i}" for i in range(101)]}):
+            self.assertEqual(self.req("PUT", "/api/visits", bad, ck)[0], 400, bad)
+        self.assertEqual(self.req("PUT", "/api/visits", {"bot": ["203.0.113.4/32", "app/"], "human": ["203.0.113.0/30"]}, ck)[0], 200)
+        self.until(lambda: kinds() == {"1": 0, "2": 0, "3": 0, "4": 1, "5": 0, "6": 1, "7": 2})
+        self.assertEqual(self.req("GET", "/api/visits", cookie=ck)[1], {"bot": ["203.0.113.4", "app/"], "human": ["203.0.113.0/30"]})
+        self.assertEqual(json.loads(P.cdn_backup.Backup.unpack(self.panel.backup.pack())["tables"]["settings"]["who"])["bot"], ["203.0.113.4", "app/"])
+        self.assertEqual(self.req("GET", "/api/visits")[0], 401)
+
+    def test_health(self):
+        ck, H = self.login(), self.panel.health
+        self.assertEqual([x["kind"] for x in H.look()["found"]], ["totp"])  # a new panel is not told off for what it cannot have yet
+        self.panel.save_site({**SITE, "origin_host": "1.1.1.1", "options": {"waf": "log"}}, "t"); self.panel.save_site({**SITE, "origin_host": "1.1.1.1", "domain": "b.example.com", "origin_scheme": "https"}, "t"); self.panel.save_site({**SITE, "domain": "c.example.com", "origin_host": "10.0.0.5", "options": {"waf": "off"}}, "t")
+        self.store.run("UPDATE sites SET created=created-900000")
+        r1, n1 = self.node("one", "192.0.2.1"); n1.sync(); r2, n2 = self.node("two", "192.0.2.2"); n2.sync()
+        self.add(1500, ip="203.0.113.9", ua="Go-http-client/1.1", path="/api/clients/v2/rpc", status=404); self.add(1500, ip="192.0.2.2", ua="node", path="/x", status=404, domain="b.example.com")
+        self.add(30, path="/api/metrics", status=503); self.add(60, act="waf-sql", ip="203.0.113.8"); self.add(300, domain="b.example.com", ms=4000, path="/slow"); self.add(500, domain="b.example.com", ms=90000, status=101, path="/ws")
+        self.store.run("UPDATE nodes SET stats=json_set(stats,'$.mem_total',1000,'$.mem_used',940,'$.disk_total',1000,'$.disk_used',500) WHERE ip='192.0.2.1'")
+        got = {x["kind"] + x["keys"][0].split(":", 1)[1][-3:]: x for x in self.req("POST", "/api/health/check", {}, ck)[1]["found"]}
+        text = lambda k: got[k]["title"] + got[k]["why"]
+        self.assertEqual({x["kind"] for x in got.values()}, {"flood", "errors", "slow", "plain", "totp", "waf", "copies", "failover", "room", "quota"})
+        self.assertIn("Komari", text("flood3.9")); self.assertEqual([x["t"] for x in got["flood3.9"]["do"]], ["看日志", "拉黑这个 IP"])
+        self.assertIn("（two）", text("flood2.2")); self.assertIn("你自己的机器", text("flood2.2")); self.assertEqual(len(got["flood2.2"]["do"]), 1)  # never offers to block an own machine
+        self.assertIn("503", text("errorscom")); self.assertIn("4.0 秒", text("slowcom")); self.assertEqual(got["plaincom"]["keys"], ["plain:a.example.com"]); self.assertIn("94%", text("roommem"))
+        # blocked, ignored and brought back
+        self.panel.save_site({"options": {"ip_deny": ["203.0.113.9"]}}, "t", "a.example.com"); self.assertNotIn("flood:a.example.com|203.0.113.9", [k for x in H.look()["found"] for k in x["keys"]])
+        for bad in ({"keys": ["totp:x"], "days": 0}, {"keys": [], "days": 0}, {"keys": ["totp:"], "days": 5}, {"keys": "totp:", "days": 0}): self.assertEqual(self.req("POST", "/api/health/ignore", bad, ck)[0], 400, bad)
+        s, r, _ = self.req("POST", "/api/health/ignore", {"keys": ["totp:"], "days": 7}, ck); self.assertEqual((s, r["hidden"], "totp" in [x["kind"] for x in r["found"]]), (200, 1, False))
+        self.store.set("health_off", json.dumps({"totp:": int(time.time()) - 5})); self.assertIn("totp", [x["kind"] for x in H.look()["found"]])
+        self.req("POST", "/api/health/ignore", {"keys": ["plain:a.example.com"], "days": 0}, ck); self.panel.save_site({"origin_scheme": "http"}, "t", "b.example.com")
+        self.assertEqual([x["keys"] for x in H.look()["found"] if x["kind"] == "plain"], [["plain:b.example.com"]])  # only the new one
+        r = self.req("POST", "/api/health/restore", {}, ck)[1]; self.assertEqual((r["hidden"], [x["keys"] for x in r["found"] if x["kind"] == "plain"]), (0, [["plain:a.example.com", "plain:b.example.com"]]))
+        self.panel.updater.latest = {"at": time.time(), "commit": "0" * 40, "version": "99.0.0"}; self.assertIn("99.0.0", [x for x in H.look()["found"] if x["kind"] == "update"][0]["title"])
+        self.assertEqual(self.req("GET", "/api/health")[0], 401); self.assertEqual(self.req("GET", "/api/health", cookie=ck)[0], 200)
+
+    def test_offsite_copy(self):
+        O, ck, pw = P.cdn_offsite, self.login(), {"password": "correct horse 1"}
+        code = O.new_code(); box = O.seal(b"x" * 5000, code)
+        self.assertRegex(code, r"^([0-9A-Z]{5}-){4}[0-9A-Z]{5}$"); self.assertNotIn(b"xxxx", box); self.assertNotEqual(box, O.seal(b"x" * 5000, code))
+        self.assertEqual(O.unseal(box, code.lower().replace("-", " ").replace("0", "o").replace("1", "l")), b"x" * 5000)
+        for data, c in ((box, O.new_code()), (box, "x"), (box[:-1] + bytes([box[-1] ^ 1]), code), (box[:60] + bytes([box[60] ^ 1]) + box[61:], code), (b"junk" * 50, code), (box[:50], code)):
+            with self.assertRaises(ValueError): O.unseal(data, c)
+        self.panel.save_site(SITE, "t"); r1, n1 = self.node("one", "192.0.2.1"); n1.sync(); self.assertFalse((r1 / "var/lib/cdn-node/backup").exists())
+        r2, n2 = self.node("two", "192.0.2.2"); use(r1)
+        view = lambda: self.req("GET", "/api/offsite", cookie=ck)[1]
+        self.assertFalse(view()["on"]); self.assertEqual(self.req("POST", "/api/offsite/start", {"password": "x"}, ck)[0], 403)
+        s, r, _ = self.req("POST", "/api/offsite/start", pw, ck); code = r["code"]; self.assertEqual(s, 200)
+        n1.sync(); n1.sync(); v = view(); self.assertEqual(([x["state"] for x in v["nodes"]], v["saved"], v["error"]), (["ok", "offline"], False, ""))
+        self.assertNotIn(code, json.dumps(v)); self.assertEqual(self.req("POST", "/api/offsite/code", {"password": "x"}, ck)[0], 403); self.assertEqual(self.req("POST", "/api/offsite/code", pw, ck)[1]["code"], code)
+        self.req("POST", "/api/offsite/saved", {}, ck); self.assertTrue(view()["saved"])
+        f, = (r1 / "var/lib/cdn-node/backup").iterdir(); self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600); self.assertEqual(stat.S_IMODE(f.parent.stat().st_mode), 0o700)
+        kept = f.read_bytes(); self.assertNotIn(b"a.example.com", kept); self.assertIn(b"a.example.com", __import__("zlib").decompress(O.unseal(kept, code), 31))
+        self.assertEqual(self.req("GET", "/api/node/backup")[0], 401); self.assertEqual(self.req("GET", "/api/node/backup", Authorization="Bearer x")[0], 401)
+        # a node that does not know about copies is not sent one; a week is kept; a damaged download or a full disk changes nothing
+        old = self.store.one("SELECT * FROM nodes WHERE ip='192.0.2.2'"); self.assertIsNone(self.panel.offsite.for_node(old, {"version": "1.7.0"})); self.assertIsNotNone(self.panel.offsite.for_node(old, {"version": "1.8.0"}))
+        self.panel.dns.extra = {"panel.example.com": ["192.0.2.2"]}; self.assertIsNone(self.panel.offsite.for_node(old, {"version": "1.8.0"})); self.panel.dns.extra = {}
+        for i in range(1, 10): (f.parent / f"202601{i:02}-010101.cdnbak").write_bytes(b"old")
+        (f.parent / "20260109-000000.cdnbak").write_bytes(b"older"); before = {x.name for x in f.parent.iterdir()}
+        n1.copies.fetch(n1.url, n1.cfg["token"], {"name": "20270101-000000.cdnbak", "sha": "0" * 64}); self.assertIn("不完整", n1.copies.error); self.assertEqual({x.name for x in f.parent.iterdir()}, before)
+        n1.copies.fetch(n1.url, n1.cfg["token"], {"name": "../x", "sha": "0" * 64}); self.assertIn("不对", n1.copies.error)
+        n1.sync(); self.assertIn("不对", view()["nodes"][0]["error"]); time.sleep(1.1)
+        with mock.patch.object(A.shutil, "disk_usage", lambda p: mock.Mock(free=1, total=2, used=1)): self.req("POST", "/api/backup", {}, ck); n1.sync(); self.assertIn("磁盘", n1.copies.error)
+        n1.sync(); self.assertEqual(n1.copies.error, ""); names = sorted(x.name for x in f.parent.iterdir()); self.assertEqual(len(names), 7); self.assertEqual(names[0], "20260104-010101.cdnbak"); self.assertNotIn(f.name, names)
+        # a file taken from the node by hand works as well, with the code only
+        data = __import__("base64").b64encode((f.parent / names[-1]).read_bytes()).decode()
+        self.assertEqual(self.req("POST", "/api/backup/restore", {**pw, "data": data, "code": O.new_code()}, ck)[0], 400); self.assertEqual(self.req("POST", "/api/backup/restore", {**pw, "data": data, "code": code}, ck)[0], 200)
+        self.assertEqual(self.panel.offsite.conf()["code"], code); self.assertEqual(self.req("POST", "/api/offsite/find", {}, ck)[0], 400)  # has nodes
+        # the server is gone: a new, empty panel under the same name
+        self.store.db.close()
+        for x in [*TMP.glob("p.db*"), *(TMP / "backups").iterdir()]: x.unlink()
+        self.store = P.Store(str(TMP / "p.db")); self.panel = P.Handler.panel = P.Panel(self.store); self.panel.dns.lookup = lambda d: ["192.0.2.1"]; self.store.set("password", P.hash_password("correct horse 1")); ck = self.login()
+        def ask():
+            with self.assertRaises(A.urllib.error.HTTPError) as e: n1.sync()
+            n1.copies.give(n1.url, e.exception)
+        ask(); self.assertIsNone(n1.copies.given); self.assertEqual(self.req("POST", "/api/node/rescue", {"id": "x"})[0], 404)
+        self.assertEqual(self.req("POST", "/api/offsite/find", {}, ck)[0], 200); self.assertEqual(view()["find"]["got"], [])
+        self.assertEqual(self.req("POST", "/api/node/rescue", {"id": "x", "name": names[-1], "data": data})[0], 400)
+        want = self.panel.offsite.wanted(); self.assertEqual(self.req("POST", "/api/node/rescue", {"id": want, "name": names[-1], "data": "eHh4"})[0], 400)
+        ask(); ask(); got, = view()["find"]["got"]; self.assertEqual((got["name"], len(got["from"])), (names[-1], 1))
+        go = lambda c: self.req("POST", "/api/backup/restore", {**pw, "found": got["id"], "code": c}, ck)
+        self.assertEqual(go(O.new_code())[0], 400); s, r, _ = go(code); self.assertEqual((s, r["sites"], r["nodes"]), (200, 1, 2))
+        n1.sync(); n1.sync(); self.assertIsNone(view()["find"]); self.assertTrue(view()["saved"])  # the node belongs to the new panel without joining again
+        self.panel.offsite.refresh(); n1.sync(); n1.sync(); self.assertEqual(view()["nodes"][0]["state"], "ok"); self.assertEqual(self.panel.offsite.conf()["code"], code)
+        for i in range(8):
+            if i < 1: self.store.run("DELETE FROM nodes"); self.panel.offsite.find(); want = self.panel.offsite.wanted()
+            give = lambda: self.panel.offsite.give({"id": want, "name": names[-1], "data": __import__("base64").b64encode(O.MAGIC + bytes([i]) * 200).decode()}, "203.0.113.1")
+            if i < 5: give()
+            else:
+                with self.assertRaises(ValueError): give()
+        self.assertEqual(self.req("DELETE", "/api/offsite", {}, ck)[0], 200); self.assertFalse(view()["on"]); self.assertFalse((TMP / "backups" / "offsite.cdnbak").exists())
 
     def test_flood_of_long_requests(self):
         self.panel.save_site(SITE, "t"); r1, n1 = self.node("one", "192.0.2.1"); n1.issuer.request = lambda d: None

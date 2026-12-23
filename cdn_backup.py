@@ -19,6 +19,7 @@ import cdn_cf
 import cdn_common as c
 import cdn_lists
 import cdn_probe
+import cdn_visits
 
 FORMAT, PACKED, OPEN = 1, 6 << 20, 40 << 20
 KEEP = {"auto": 14, "hand": 10, "before": 5}
@@ -27,7 +28,7 @@ SITE = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_profile"
 NODE = ("id", "name", "region", "ip", "is_primary", "token_hash", "limit_gb", "probe_id", "cut", "created")
 CERT = ("domain", "fp", "fullchain", "privkey")
 OWN = (*CERT, "info", "created")
-KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "graphs", "cert_notes", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token")
+KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "graphs", "cert_notes", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token", "who", "offsite")
 
 
 class Backup(threading.Thread):
@@ -163,7 +164,7 @@ class Backup(threading.Thread):
                 own.append({"domain": r["domain"], "fp": hashlib.sha256(got["fullchain"].encode()).hexdigest(), "fullchain": got["fullchain"], "privkey": got["privkey"],
                             "info": json.dumps({k: got[k] for k in ("names", "start", "expires", "issuer", "trusted", "why")}), "created": int(r.get("created") or time.time())})
         got = {k: str(v) for k, v in t["settings"].items() if k in KEYS}
-        for k in ("lists", "guard", "tune", "waf", "cf", "graphs", "cert_notes"):
+        for k in ("lists", "guard", "tune", "waf", "cf", "graphs", "cert_notes", "who", "offsite"):
             if got.get(k) and not isinstance(json.loads(got[k]), dict):
                 raise ValueError("备份里的设置不对")
         cdn_lists.clean_modes(json.loads(got.get("lists") or "{}"))
@@ -175,6 +176,13 @@ class Backup(threading.Thread):
             x["sites"] = [d for d in x["sites"] if d in names]
         got["graphs"] = json.dumps(charts, ensure_ascii=False)
         got["cert_notes"] = json.dumps({d: c.clean_words(v, 100, "备注") for d, v in json.loads(got.get("cert_notes") or "{}").items() if d in names}, ensure_ascii=False)
+        if got.get("who"):
+            got["who"] = json.dumps(cdn_visits.clean(json.loads(got["who"])), ensure_ascii=False)
+        if got.get("offsite"):  # the same recovery code goes on working after the move
+            o = json.loads(got["offsite"])
+            if o.get("on") is not True or not re.fullmatch(r"([0-9A-HJKMNP-TV-Z]{5}-){4}[0-9A-HJKMNP-TV-Z]{5}", str(o.get("code"))):
+                raise ValueError("备份里的设置不对")
+            got["offsite"] = json.dumps({"on": True, "saved": bool(o.get("saved")), "code": o["code"]})
         g = json.loads(got.get("guard") or "{}")
         g = {**{k: c.clean_bool(g[k]) for k in ("on", "ban", "month") if k in g}, **({"day_gb": g["day_gb"] and c.clean_int(g["day_gb"], 0, 10**6, "每天流量上限")} if "day_gb" in g else {}),
              "allow": [c.clean_net(v) for v in g.get("allow", [])]}
@@ -201,6 +209,8 @@ class Backup(threading.Thread):
     def restore(self, data, actor, trusted=False):
         raw, (sites, nodes, certs, own, got) = self.parse(data, trusted)
         saved = self.make("before")
+        if self.s.get("offsite"):  # never go back to an earlier recovery code
+            got["offsite"] = self.s.get("offsite")
         put = lambda table, row: self.s.run(f"INSERT INTO {table}({','.join(row)}) VALUES({','.join('?' * len(row))})", *row.values())
         with self.db_lock:
             self.s.run("BEGIN IMMEDIATE")
@@ -232,6 +242,7 @@ class Backup(threading.Thread):
                 for k, v in got.items():
                     self.s.set(k, v)
                 self.s.set("cf_state", "")
+                self.s.set("offsite_last", "")
                 self.s.set("version", max(int(self.s.get("version", 0)), c.clean_int(raw.get("rev", 0), 0, 2**40, "备份编号")) + 1)
                 self.s.event(actor, f"恢复备份（{time.strftime('%Y-%m-%d %H:%M', time.gmtime(int(raw['at']) + 28800))}，{len(sites)} 个域名、{len(nodes)} 个节点）。恢复前的设置存为 {saved}")
                 self.s.run("COMMIT")
@@ -248,6 +259,7 @@ class Backup(threading.Thread):
                 if not any(f["name"].startswith(today) for f in self.files()) and self.s.one("SELECT 1 FROM sites UNION SELECT 1 FROM nodes"):
                     self.make("auto")
                 self.error = ""
+                self.p.offsite.refresh()
             except (OSError, sqlite3.Error) as exc:
                 self.error = "自动备份失败：" + (exc.strerror or "" if isinstance(exc, OSError) else "数据库忙")
                 print("backup:", exc, flush=True)

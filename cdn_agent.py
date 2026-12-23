@@ -2,6 +2,7 @@
 """Node agent: pulls the desired configuration from the panel, applies it to
 nginx (with rollback), and reports health and traffic. Runs as root."""
 import ast
+import base64
 import calendar
 import glob
 import gzip
@@ -49,6 +50,8 @@ MAX_ROWS = 2000  # request details sent per sync; totals are always complete
 MAX_ROW_BYTES = 3 << 20
 INTERVAL = 20
 MAX_LIST = 40 << 20
+BACKUP = ROOT + "/var/lib/cdn-node/backup"
+MAX_COPY, COPIES = 5 << 20, 7  # the panel's encrypted backups: the last one of each of the last 7 days
 
 
 def log(*args):
@@ -842,6 +845,75 @@ def fetch_lists(url, token, lists):
             log("list", name, "not updated:", exc)
 
 
+class Copies:
+    """Encrypted backups of the panel, kept here in case its server is lost. This machine cannot read them, and the panel cannot make it delete them."""
+    NAME = re.compile(r"\d{8}-\d{6}\.cdnbak")
+
+    def __init__(self):
+        self.error, self.given = "", None
+        self.look()
+
+    def look(self):
+        self.have = []
+        for name in sorted(os.listdir(BACKUP) if os.path.isdir(BACKUP) else [], reverse=True):
+            if self.NAME.fullmatch(name):
+                with open(f"{BACKUP}/{name}", "rb") as f:
+                    data = f.read(MAX_COPY + 1)
+                self.have.append({"name": name, "sha": hashlib.sha256(data).hexdigest(), "size": len(data)})
+
+    def report(self):
+        return {"list": self.have, **({"error": self.error} if self.error else {})}
+
+    def fetch(self, url, token, want):
+        if not isinstance(want, dict) or any(x["sha"] == want.get("sha") for x in self.have):
+            return
+        try:
+            name, sha = str(want.get("name")), str(want.get("sha"))
+            if not self.NAME.fullmatch(name) or not re.fullmatch("[0-9a-f]{64}", sha):
+                raise ValueError("面板给的备份信息不对")
+            if shutil.disk_usage(ROOT or "/").free < 200 << 20:
+                raise ValueError("磁盘剩余不到 200 MB，没有保存")
+            req = urllib.request.Request(url + "/api/node/backup", headers={"Authorization": "Bearer " + token, "User-Agent": "cdn-node"})
+            with OPENER.open(req, timeout=60) as r:
+                data = r.read(MAX_COPY + 1)
+            if len(data) > MAX_COPY or hashlib.sha256(data).hexdigest() != sha:
+                raise ValueError("下载的备份不完整，稍后会再试")
+            os.makedirs(BACKUP, mode=0o700, exist_ok=True)
+            tmp = f"{BACKUP}/new.tmp"
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, f"{BACKUP}/{name}")
+            days = []
+            for old in sorted(filter(self.NAME.fullmatch, os.listdir(BACKUP)), reverse=True):
+                if old[:8] in days or len(days) >= COPIES:
+                    os.unlink(f"{BACKUP}/{old}")
+                else:
+                    days.append(old[:8])
+            self.error = ""
+            self.look()
+            log("panel backup kept:", name)
+        except (OSError, ValueError) as exc:
+            self.error = (str(exc) if type(exc) is ValueError else "下载或保存失败：" + (getattr(exc, "strerror", None) or str(exc)))[:160]
+            log("panel backup:", exc)
+
+    def give(self, url, exc):
+        """The panel does not know this machine and asks for a copy: its server was replaced. It still needs the recovery code to read it."""
+        if not isinstance(exc, urllib.error.HTTPError) or exc.code != 401 or not self.have:
+            return
+        try:
+            want = json.loads(exc.read(4096)).get("want_backup")
+            if want and want != self.given:
+                with open(f"{BACKUP}/{self.have[0]['name']}", "rb") as f:
+                    data = f.read(MAX_COPY)
+                post(url + "/api/node/rescue", {"id": want, "name": self.have[0]["name"], "data": base64.b64encode(data).decode()})
+                self.given = want
+                log("gave the panel its backup")
+        except (OSError, ValueError, AttributeError) as err:
+            log("panel backup not given:", err)
+
+
 def drop_lists(lists):
     """Once nginx has reloaded: remove the files it no longer reads."""
     for path in glob.glob(f"{LISTS}/*.conf"):
@@ -1016,6 +1088,7 @@ class Agent:
         self.health, self.issuer, self.jobs = Health(self.quality.add), Issuer(), Jobs()
         self.domains, self.own, self.applied, self.error, self.upload = [], set(), None, None, []
         self.reload_due, self.guard, self.catch_all = False, Guard(self.state), None
+        self.copies = Copies()
         here = os.path.dirname(os.path.abspath(__file__))
         self.build = hashlib.sha256("".join(read(f"{here}/{f}") for f in PROGRAM).encode()).hexdigest()[:12]
 
@@ -1025,7 +1098,7 @@ class Agent:
         self.guard.judge()
         self.guard.firewall()  # before talking to the panel, which may be slow or down
         report = self.guard.report()
-        stats = {**system_stats(s), "build": self.build, "version": c.VERSION, "guard": report["stats"]}
+        stats = {**system_stats(s), "build": self.build, "version": c.VERSION, "guard": report["stats"], "copies": self.copies.report()}
         self.quality.take(s)
         # a flood of very long requests must never make the report too large for the panel to accept
         while len(json.dumps(s.get("rows", []))) > MAX_ROW_BYTES:
@@ -1059,9 +1132,10 @@ class Agent:
             for k in asked:
                 self.issuer.results.pop(k, None)
         self.upload = resp.get("want_certs", [])
-        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "cert_asks", "jobs", "update")}
+        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "cert_asks", "jobs", "update", "backup")}
         write(STATE, json.dumps(s), 0o600)
         fetch_lists(self.url, self.cfg["token"], resp.get("lists") or {})
+        self.copies.fetch(self.url, self.cfg["token"], resp.get("backup"))
         again = self.apply(resp) or bool(self.upload)
         plan, new = read_json(f"{UPDATE}/plan.json"), resp.get("update")
         if plan and plan["build"] == self.build:
@@ -1141,6 +1215,7 @@ class Agent:
                 again = self.sync()
             except (OSError, urllib.error.URLError, ValueError, KeyError) as exc:
                 log("sync failed:", exc)
+                self.copies.give(self.url, exc)
                 self.offline()
             self.rest(1 if again else INTERVAL)
 

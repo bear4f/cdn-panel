@@ -73,7 +73,7 @@ for i, name, extra in ((4, "首尔 1", dict(build="old", version="1.1.9")), (5, 
     s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=? WHERE id=?", P.sha(str(i)), now + 86400, s.get("version"), json.dumps({**st, "guard": {}, **extra}), i)
 st["version"] = C.VERSION; s.run("UPDATE nodes SET stats=? WHERE id=1", json.dumps(st)); s.run("UPDATE nodes SET applied=?", s.get("version"))
 P.UPDATES = d; Path(d, "ready").touch()
-P.Updater.fetch = lambda self, url, accept="": "1.8.0" if url.endswith("VERSION") else "a" * 40
+P.Updater.fetch = lambda self, url, accept="": "1.9.0" if url.endswith("VERSION") else "a" * 40
 def pretend():
     tried = set()
     while True:
@@ -89,7 +89,7 @@ def pretend():
             with P.LOCK: p.certs.take(s.one("SELECT * FROM nodes WHERE id=1"), {a["id"]: dict(ok=a["domain"] != "chat.example.com", message=said if a["domain"] != "chat.example.com" else "Let's Encrypt 连不上域名的 80 端口，请检查节点的防火墙")})
         if os.path.exists(p.updater.request):
             os.remove(p.updater.request)
-            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.8.0"))); time.sleep(wait)
+            for state, wait in (("applying", 6), ("done", 0)): Path(d, "status.json").write_text(json.dumps(dict(state=state, at=P.now(), message="正在下载并更新面板" if wait else "已更新到 1.9.0"))); time.sleep(wait)
 threading.Thread(target=pretend, daemon=True).start()
 P.Dns.lookup = lambda self, d: {"shop.example.com": ["192.0.2.1"], "app.example.com": ["192.0.2.2"], "blog.example.com": []}.get(d, ["192.0.2.1"])
 # failover and backups: a pretend Cloudflare where one domain has already been moved off the machine that is offline
@@ -120,5 +120,12 @@ for key, sites, mode in (("full", ["shop.example.com", "app.example.com"], "bloc
     t = next(t for t in G.TEMPLATES if t["id"] == key)
     p.graphs.save({"name": t["name"], "nodes": t["nodes"], "sites": sites, "all": not sites, "mode": mode}, "管理员")
 s.run("UPDATE nodes SET applied=?", s.get("version"))
-p.backup.make("hand")
+# programs among the visitors, one of them left behind on some server, and copies of the backup on the nodes
+def calls(domain, n, ip, ua, path, status, every): p._requests(1, [[now - i * every, domain, ip, "GET", path, "", status, 180, 40, "", "", ua, "", 0, "HTTP/1.1"] for i in range(n)], {domain})
+calls("app.example.com", 2400, "192.0.2.3", "node", "/api/agent/check-in", 200, 36); calls("shop.example.com", 1500, "203.0.113.90", "Go-http-client/1.1", "/api/clients/v2/rpc", 404, 57)
+calls("chat.example.com", 300, "203.0.113.20", UA[0], "/room", 200, 200); calls("chat.example.com", 60, "203.0.113.21", UA[1], "/api/send", 502, 300)
+s.run("UPDATE sites SET created=created-?", 30 * 86400)
+p.backup.parse = lambda *a: None  # the made-up certificates above would be refused
+p.offsite.here = lambda n: n["id"] == 3; p.offsite.start("管理员"); p.offsite.noted(); copy = p.offsite.last()
+for r in s.all("SELECT id,stats FROM nodes WHERE stats<>'{}'"): s.run("UPDATE nodes SET stats=? WHERE id=?", json.dumps({**json.loads(r["stats"]), "copies": {"list": [dict(name=copy["name"], sha=copy["sha"], size=copy["size"])] * 4 if r["id"] == 1 else []}}), r["id"])
 P.serve()
