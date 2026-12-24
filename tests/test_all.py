@@ -1277,6 +1277,47 @@ class Test(unittest.TestCase):
         self.assertEqual(self.req("POST", f"/api/certs/{d}/test", {}, ck)[0], 200); self.store.run("UPDATE cert_asks SET ts=ts-7200"); self.panel.certs.waiting({d}); self.assertEqual(self.store.one("SELECT message FROM cert_asks")["message"], "节点没有返回结果")
         self.store.run("UPDATE nodes SET last_seen=5"); self.assertIn("不在线", ask("test", 400))
 
+    def test_certificate_leftovers(self):
+        """A deleted domain leaves no certificate behind, and nothing that belongs to somebody else is touched."""
+        self.login(); r1, n1 = self.node("one", "192.0.2.1"); r2, n2 = self.node("two", "192.0.2.2"); acme = f"{r1}/var/www/acme"
+        conf = lambda d, path=acme, more="", hosts=None, how="webroot": f"version = 2.1.0\narchive_dir = {r1}/etc/letsencrypt/archive/{d}\n[renewalparams]\naccount = 1\nauthenticator = {how}\nwebroot_path = {path},\n{more}[[webroot_map]]\n" + "".join(f"{h} = {path}\n" for h in hosts or [d])
+        use(r1)
+        for good, text in ((True, conf("a.example.com")), (True, conf("a.example.com").split("[[")[0]), (False, conf("a.example.com", "/var/www/html")), (False, conf("a.example.com", hosts=["a.example.com", "b.example.com"])), (False, conf("a.example.com", f"{acme}, /srv")),
+                           (False, conf("a.example.com", more="renew_hook = systemctl reload postfix\n")), (False, conf("a.example.com", how="nginx")), (False, ""), (False, "x")):
+            self.assertEqual(A.made_here("a.example.com", text), good, text)
+        names = ["a.example.com", "hand.example.com", "used.example.com", "stay.example.com"]; renew = r1 / "etc/letsencrypt/renewal"; renew.mkdir(parents=True)
+        for d in names:
+            self.panel.save_site({**SITE, "domain": d}, "t"); make_cert(r1 / f"etc/letsencrypt/live/{d}", d)
+            (renew / f"{d}.conf").write_text(conf(d, more="deploy_hook = x\n" if d[0] == "h" else ""))
+        real, calls, state = A.run, [], {"certbot": 1, "nginx": 0}
+        def run(cmd, timeout=60):
+            if cmd[:2] == ["nginx", "-T"]: return state["nginx"], f"# configuration file /etc/nginx/x\nssl_certificate {r1}/etc/letsencrypt/live/used.example.com/fullchain.pem;"
+            if cmd[0] != "certbot": return real(cmd, timeout)
+            calls.append(cmd[1:])
+            if not state["certbot"]: (A.LIVE and renew / f"{cmd[-1]}.conf").unlink()
+            return state["certbot"], "Another instance of Certbot is already running."
+        p = mock.patch.object(A, "run", run); p.start(); self.addCleanup(p.stop)
+        def round_(times=2):
+            for r, n in ((r1, n1),) * times + ((r2, n2),) * times:
+                use(r); n.sync(); self.until(lambda: not n.issuer.busy)
+        has = lambda r: sorted(x.name for x in (r / "etc/cdn-node/certs").glob("*")); round_(3); self.assertEqual((has(r1), has(r2)), (sorted(names),) * 2)
+        self.panel.save_site({**SITE, "domain": names[3], "enabled": False}, "t", names[3]); round_(); self.assertEqual((has(r1), has(r2), calls), (sorted(names), sorted(names), []))  # switched off is not deleted
+        for d in names[:3]: self.panel.delete_site(d, "t")
+        state["nginx"] = 1; round_(1); self.assertEqual((has(r1), calls), (sorted(names), []))  # no answer from nginx: nothing is deleted
+        state["nginx"] = 0; n1.issuer.later.clear(); n2.issuer.later.clear(); round_()
+        self.assertEqual((has(r1), has(r2)), (["hand.example.com", "stay.example.com", "used.example.com"], [names[3]]))
+        self.assertEqual(calls, [["delete", "-n", "--cert-name", "a.example.com"]]); self.assertEqual(self.store.all("SELECT * FROM gone"), [{"domain": "a.example.com", "node": 1}])  # certbot was busy: later again
+        state["certbot"] = 0; n1.issuer.later.clear(); round_(); round_(); self.assertEqual((len(calls), self.store.all("SELECT * FROM gone"), n1.issuer.gone, n1.issuer.later), (2, [], {}, {}))
+        self.assertEqual(sorted(x.name for x in renew.glob("*")), [f"{d}.conf" for d in ("hand.example.com", "stay.example.com", "used.example.com")])
+        said = [e["text"] for e in self.store.all("SELECT text FROM events WHERE actor='one'")]
+        self.assertEqual((sum("已清理 a.example.com" in x for x in said), sum("已保留" in x for x in said)), (1, 2)); self.assertNotIn("gone", json.loads((r1 / "var/lib/cdn-node/state.json").read_text())["last"])
+        # added again before the node came round: it stays
+        self.panel.delete_site(names[3], "t"); self.panel.save_site({**SITE, "domain": names[3]}, "t"); round_(); self.assertEqual((has(r2), len(calls)), ([names[3]], 2))
+        # the first start of this version looks up what earlier ones left behind
+        self.panel.delete_site(names[3], "t"); self.store.run("DROP TABLE gone"); again = P.Store(str(TMP / "p.db")); self.addCleanup(again.db.close)
+        self.assertEqual({(r["domain"], r["node"]) for r in again.all("SELECT * FROM gone")}, {(d, n) for d in names for n in (1, 2)})
+        round_(); self.assertEqual((has(r2), len(calls)), ([], 3)); self.panel.make_primary(2, "t"); self.panel.delete_node(1, "t"); self.assertEqual(self.store.all("SELECT * FROM gone WHERE node=1"), [])
+
     def test_certificate_reasons(self):
         for out, why in (("Another instance of Certbot is already running.", "正在忙"), ("Command '['certbot']' timed out after 240 seconds", "太久"), ("[Errno 2] No such file or directory: 'certbot'", "没有安装"),
                          ("Type:   dns\n  Detail: DNS problem: NXDOMAIN looking up A for x - check that a DNS record exists", "DNS 记录"), ("Type: caa\nDetail: CAA record for x prevents issuance", "CAA"),

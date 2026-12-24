@@ -720,6 +720,15 @@ def cert_reason(out):
     return why
 
 
+def made_here(domain, conf):
+    """Whether certbot's notes on a certificate say it was made by Issuer.obtain, for this one domain and without anything added by hand."""
+    top, _, hosts = conf.partition("[[webroot_map]]")
+    top, hosts = (dict(re.findall(r"^[ \t]*([^\s#=]+)[ \t]*=[ \t]*(.*?)[ \t]*$", x, re.M)) for x in (top, hosts))
+    paths = {p.rstrip(", /") for p in (top.get("webroot_path", ""), *hosts.values())} - {""}
+    return (top.get("authenticator") == "webroot" and paths == {ROOT + "/var/www/acme"} and set(hosts) <= {domain}
+            and not any(k.endswith("_hook") for k in top))
+
+
 class Issuer:
     """Primary node only: certificates come from the certbot already on the machine.
 
@@ -730,6 +739,7 @@ class Issuer:
     def __init__(self):
         self.busy, self.retry_at, self.fails, self.errors = set(), {}, {}, {}
         self.asked, self.results = {}, {}
+        self.gone, self.later = {}, {}
         self.lock, self.turn = threading.Lock(), threading.Lock()
 
     def request(self, domains):
@@ -787,6 +797,46 @@ class Issuer:
             self.retry_at[domain] = at
             self.errors[domain] = f"证书申请失败：{(why := cert_reason(out))}。北京时间 {beijing(at)} 自动重试"
             return why
+
+    def forget(self, domains):
+        """Clears away what is left of deleted domains. Call it only once nginx runs without them.
+
+        The machine may have other uses for certbot and nginx, and nginx does not start when a certificate it names is missing."""
+        todo = [d for d in map(c.clean_domain, domains) if d not in self.busy and d not in self.gone and time.time() >= self.later.get(d, 0)]
+        if not todo:
+            return
+        code, text = run(["nginx", "-T"])
+        for domain in todo:
+            self.later[domain] = time.time() + 1800
+            if code:
+                continue
+            used = [p for p in (f"{CERTS}/{domain}/", f"{LIVE}/{domain}/", f"{ROOT}/etc/letsencrypt/archive/{domain}/") if p in text]
+            conf = read(f"{ROOT}/etc/letsencrypt/renewal/{domain}.conf")
+            if used or conf is not None and not made_here(domain, conf):
+                self._gone(domain, "kept")
+                continue
+            shutil.rmtree(f"{CERTS}/{domain}", ignore_errors=True)
+            if conf is None:
+                self._gone(domain, "")
+            else:
+                self.busy.add(domain)
+                threading.Thread(target=self._forget, args=(domain,), daemon=True).start()
+
+    def _forget(self, domain):
+        try:
+            code, out = self.certbot("delete", "-n", "--cert-name", domain)
+            good = not code and not os.path.exists(f"{ROOT}/etc/letsencrypt/renewal/{domain}.conf")
+            log("certificate delete", domain, "ok" if good else "failed: " + out[-600:])
+            if good:
+                self._gone(domain, "del")
+        finally:
+            self.busy.discard(domain)
+
+    def _gone(self, domain, how):
+        with self.lock:
+            for x in (self.retry_at, self.fails, self.errors, self.later):
+                x.pop(domain, None)
+            self.gone[domain] = how
 
     def _ask(self, number, domain, kind):
         said, good = "", False
@@ -1112,10 +1162,10 @@ class Agent:
         with self.jobs.lock:
             done = dict(self.jobs.results)
         with self.issuer.lock:
-            asked = dict(self.issuer.results)
+            asked, gone = dict(self.issuer.results), dict(self.issuer.gone)
             troubles = {d: e for d, e in self.issuer.errors.items() if d in self.domains and d not in self.own and cert_due(certs.get(d))}
         body = {"jobs": done, "stats": stats, "applied": self.applied, "error": self.error, "batch": s.get("batch"),
-                "health": self.health.result, "certs": certs, "cert_errors": troubles, "cert_done": asked, "bans": report["new"],
+                "health": self.health.result, "certs": certs, "cert_errors": troubles, "cert_done": asked, "gone_done": gone, "bans": report["new"],
                 "update": read_json(f"{UPDATE}/status.json")}
         if self.upload:
             body["cert_files"] = {d: {"fullchain": read(f"{CERTS}/{d}/fullchain.pem"),
@@ -1131,12 +1181,16 @@ class Agent:
         with self.issuer.lock:
             for k in asked:
                 self.issuer.results.pop(k, None)
+            for k in gone:
+                self.issuer.gone.pop(k, None)
         self.upload = resp.get("want_certs", [])
-        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "cert_asks", "jobs", "update", "backup")}
+        s["last"] = {k: v for k, v in resp.items() if k not in ("certs", "want_certs", "issue", "cert_asks", "gone", "jobs", "update", "backup")}
         write(STATE, json.dumps(s), 0o600)
         fetch_lists(self.url, self.cfg["token"], resp.get("lists") or {})
         self.copies.fetch(self.url, self.cfg["token"], resp.get("backup"))
         again = self.apply(resp) or bool(self.upload)
+        if not self.error:
+            self.issuer.forget([d for d in resp.get("gone", []) if d not in self.domains])
         plan, new = read_json(f"{UPDATE}/plan.json"), resp.get("update")
         if plan and plan["build"] == self.build:
             prove(plan, self.error)

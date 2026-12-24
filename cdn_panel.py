@@ -59,6 +59,7 @@ OPTION_NAMES = {
     "rate_kb": "下载限速", "rate_after": "下载限速", "rate_conn": "下载限速"}
 # day_gb: what one machine may send out per day, None = worked out from its monthly allowance; month: stop before the allowance is gone
 GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
+GONE = {"del": "已清理 {} 的证书", "kept": "{} 的证书不是面板申请的，或者这台机器上还有别的程序在用，已保留"}
 KEEP_LOGS, MAX_LOGS = 7 * 86400, 500_000
 
 SCHEMA = """
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS nodes(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT
 CREATE TABLE IF NOT EXISTS certs(domain TEXT PRIMARY KEY, fp TEXT, fullchain TEXT, privkey TEXT);
 CREATE TABLE IF NOT EXISTS own_certs(domain TEXT PRIMARY KEY, fp TEXT, fullchain TEXT, privkey TEXT, info TEXT, created INT);
 CREATE TABLE IF NOT EXISTS cert_asks(domain TEXT PRIMARY KEY, id TEXT, kind TEXT, ts INT, state TEXT, message TEXT, done INT);
+CREATE TABLE IF NOT EXISTS gone(domain TEXT, node INT, PRIMARY KEY(domain, node));
 CREATE TABLE IF NOT EXISTS traffic(ts INT, node INT, domain TEXT, req INT, bytes INT, hits INT, hit_bytes INT,
   e4 INT, e5 INT, PRIMARY KEY(ts, node, domain));
 CREATE TABLE IF NOT EXISTS net(ts INT, node INT, rx INT, tx INT, PRIMARY KEY(ts, node));
@@ -109,7 +111,10 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=15, isolation_level=None)
         os.chmod(path, 0o600)
         self.db.row_factory = sqlite3.Row
+        new = not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='gone'").fetchone()
         self.db.executescript("PRAGMA journal_mode=WAL;" + SCHEMA)
+        if new:  # gone: which nodes still have to clear away the certificate of a deleted domain; earlier versions left them all behind
+            self.db.execute("INSERT INTO gone SELECT DISTINCT substr(e.text,6), n.id FROM events e, nodes n WHERE e.text LIKE '删除域名 %'")
         if not any(r["name"] == "limit_gb" for r in self.db.execute("PRAGMA table_info(nodes)")):
             self.db.execute("ALTER TABLE nodes ADD COLUMN limit_gb INT DEFAULT 0")
         # NULL: find the matching probe entry, 0: do not use one
@@ -614,6 +619,7 @@ class Panel:
             self.s.run("DELETE FROM sites WHERE domain=?", domain)
             for table in ("certs", "own_certs", "cert_asks", "jobs", "requests"):
                 self.s.run(f"DELETE FROM {table} WHERE domain=?", domain)
+            self.s.run("INSERT OR IGNORE INTO gone SELECT ?, id FROM nodes", domain)
             self.graphs.forget(domain)
             self.certs.note(domain, "")
             self.s.bump()
@@ -815,6 +821,7 @@ class Panel:
                 raise ApiError(400, "请先把另一台设为主节点，再删除这台")
             self.s.run("DELETE FROM nodes WHERE id=?", node_id)
             self.s.run("DELETE FROM quality WHERE node=?", node_id)
+            self.s.run("DELETE FROM gone WHERE node=?", node_id)
             if self.s.one("SELECT count(*) n FROM nodes")["n"] < 2:
                 self.s.run("DELETE FROM certs")
             self.s.bump()
@@ -941,6 +948,12 @@ class Panel:
         resp["jobs"] = [{"id": j["id"], "domain": j["domain"], "kind": j["kind"], "paths": json.loads(j["paths"])} for j in
                         self.s.all("SELECT * FROM jobs WHERE kind<>'all' AND ts>=? AND ts>? ORDER BY id", node["created"], now() - 14 * 86400)
                         if str(node["id"]) not in json.loads(j["done"])][:20]
+        for d, how in (body.get("gone_done") or {}).items():
+            if self.s.one("SELECT 1 FROM gone WHERE domain=? AND node=?", str(d), node["id"]):
+                self.s.run("DELETE FROM gone WHERE domain=? AND node=?", str(d), node["id"])
+                if how in GONE:
+                    self.s.event(node["name"], GONE[how].format(d))
+        resp["gone"] = [r["domain"] for r in self.s.all("SELECT domain FROM gone WHERE node=? AND domain NOT IN (SELECT domain FROM sites) ORDER BY domain LIMIT 20", node["id"])]
         if node["is_primary"]:
             self.certs.take(node, body.get("cert_done") or {})
         own = self.certs.own()
