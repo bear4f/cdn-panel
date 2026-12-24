@@ -29,10 +29,12 @@ import cdn_cf
 import cdn_common as c
 import cdn_graph
 import cdn_health
+import cdn_history
 import cdn_lists
 import cdn_offsite
 import cdn_probe
 import cdn_rules as rules
+import cdn_speed
 import cdn_totp
 import cdn_visits
 
@@ -50,7 +52,7 @@ LOCK = threading.RLock()
 SITE_FIELDS = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_profile", "cache_days",
                "max_upload_mb", "buffering", "enabled", "cache_version", "options")
 OPTION_NAMES = {
-    "hsts_days": "HSTS", "upgrade_insecure": "自动升级 HTTPS", "ignore_query": "忽略参数", "browser_ttl": "浏览器缓存", "dev_until": "开发模式",
+    "hsts_days": "HSTS", "upgrade_insecure": "自动升级 HTTPS", "ignore_query": "忽略参数", "browser_ttl": "浏览器缓存", "wp_page": "WordPress 网页缓存", "dev_until": "开发模式",
     "ip_allow": "IP 白名单", "ip_deny": "IP 黑名单", "ua_deny": "浏览器标识黑名单", "hotlink": "防盗链", "hotlink_allow": "防盗链",
     "hotlink_empty": "防盗链", "waf": "WAF 防火墙", "waf_skip": "WAF 防火墙", "limits": "限速", "rules": "页面规则", "res_headers": "响应头",
     "req_headers": "请求头", "sec_headers": "安全响应头", "hide_origin": "隐藏源站信息", "host_header": "回源域名", "origin_verify": "源站证书校验",
@@ -61,6 +63,10 @@ OPTION_NAMES = {
 # day_gb: what one machine may send out per day, None = worked out from its monthly allowance; month: stop before the allowance is gone
 GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
 GONE = {"del": "已清理 {} 的证书", "kept": "{} 的证书不是面板申请的，或者这台机器上还有别的程序在用，已保留"}
+WP_JOBS = (1, 11, 0)  # first version of the node program that caches pages of WordPress
+# What an editor sends when something visible changes. The answer 2xx of the API is proof enough that it was allowed.
+WP_API = re.compile(r"(/wp-json|(^|&)rest_route=)/(wp/v2/(?!users|settings|search|media|block-renderer|plugins)[a-z_-]+(/[0-9A-Za-z_%/-]+)?|wc/v\d/products(/\d+)?)/?(&|$)")
+WP_FORM = re.compile(r"/wp-admin/(post|edit|edit-tags|term|nav-menus|widgets|options|options-[a-z]+|themes|customize|comment|edit-comments|plugins|upload)\.php$")
 KEEP_LOGS, MAX_LOGS = 7 * 86400, 500_000
 
 SCHEMA = """
@@ -80,6 +86,8 @@ CREATE TABLE IF NOT EXISTS traffic(ts INT, node INT, domain TEXT, req INT, bytes
 CREATE TABLE IF NOT EXISTS net(ts INT, node INT, rx INT, tx INT, PRIMARY KEY(ts, node));
 CREATE TABLE IF NOT EXISTS quality(ts INT, node INT, target TEXT, sent INT, recv INT, ms INT, PRIMARY KEY(ts, node, target));
 CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INT, domain TEXT, kind TEXT, paths TEXT, done TEXT);
+CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INT, domain TEXT, actor TEXT, site TEXT, changes TEXT);
+CREATE INDEX IF NOT EXISTS history_by_site ON history(domain, id);
 CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, node INT, domain TEXT, ip TEXT, method TEXT, path TEXT, query TEXT,
   status INT, bytes INT, ms INT, cache TEXT, ref TEXT, ua TEXT, act TEXT, blocked INT, proto TEXT, bot INT, page INT);
 CREATE INDEX IF NOT EXISTS requests_by_site ON requests(domain, ts);
@@ -468,9 +476,9 @@ class Updater:
             return "failed", "更新中断了，请用 SSH 登录后运行 cdn-panel update"
         return (state, message) if state in ("applying", "done", "failed") else ("", "")
 
-    def view(self, again=False):
+    def view(self, again=False, ask=True):
         state, message = self.status()
-        latest, commit = self.check(again), read_text(f"{HERE}/COMMIT")
+        latest, commit = self.check(again) if ask else self.latest, read_text(f"{HERE}/COMMIT")
         new, mine = numbers(latest.get("version", "0")), numbers(c.VERSION)
         return {"version": c.VERSION, "commit": commit, "latest": latest, "state": state, "message": message, "started": STARTED,
                 "ready": os.path.exists(f"{UPDATES}/ready"), "older": "commit" in latest and new < mine,
@@ -499,6 +507,7 @@ class Panel:
         self.s, self.dns, self.limiter, self.probe, self.updater = store, Dns(store), Limiter(), Probe(store), Updater(store)
         self.lists, self.certs, self.graphs = cdn_lists.Lists(store), cdn_certs.Certs(self, ApiError), cdn_graph.Graphs(self, ApiError)
         self.lists.asked = lambda: self.graphs.wants()[1]
+        self.history = cdn_history.History(store, OPTION_NAMES)
         self.visits, self.url = cdn_visits.Visits(store), lambda: PUBLIC_URL
         store.country = lambda ip: self.lists.country.find(ip)
         self.cf, self.backup, self.totp_new = cdn_cf.Failover(self), cdn_backup.Backup(self, LOCK), None
@@ -595,8 +604,11 @@ class Panel:
             values = [json.dumps(v) if isinstance(v, dict) else int(v) if isinstance(v, bool) else v for v in (site[k] for k in SITE_FIELDS)]
             self.s.run(f"INSERT OR REPLACE INTO sites({','.join(SITE_FIELDS)},created) VALUES({','.join('?' * (len(SITE_FIELDS) + 1))})",
                        *values, old["created"] if old else now())
+            if old:
+                self.history.keep(old, site, actor)
             self.s.bump()
             changed = list(dict.fromkeys(OPTION_NAMES[k] for k in before if before[k] != site["options"][k]))
+            changed += [cdn_history.FIELDS[k] for k in cdn_history.FIELDS if old and old[k] != site[k]]
             self.s.event(actor, f"{'修改' if old else '添加'}域名 {site['domain']}" + (f"（{'、'.join(changed)}）" if changed else ""))
         self.dns.wake.set()
         return site
@@ -660,7 +672,9 @@ class Panel:
             if action != "set" or not isinstance(new, dict) or not new or not set(new) <= set(self.BATCH):
                 raise ApiError(400, "请选择要修改的内容")
             changes = [(s["domain"], o) for s in sites if (o := c.clean_options({**s["options"], **new})) != s["options"]]
+            olds = {s["domain"]: s for s in sites}
             for d, o in changes:
+                self.history.keep(olds[d], {**olds[d], "options": o}, actor)
                 self.s.run("UPDATE sites SET options=? WHERE domain=?", json.dumps(o), d)
             if changes:
                 self.s.bump()
@@ -672,7 +686,7 @@ class Panel:
         with LOCK:
             self.site(domain)
             self.s.run("DELETE FROM sites WHERE domain=?", domain)
-            for table in ("certs", "own_certs", "cert_asks", "jobs", "requests"):
+            for table in ("certs", "own_certs", "cert_asks", "jobs", "requests", "history"):
                 self.s.run(f"DELETE FROM {table} WHERE domain=?", domain)
             self.s.run("INSERT OR IGNORE INTO gone SELECT ?, id FROM nodes", domain)
             self.graphs.forget(domain)
@@ -681,6 +695,34 @@ class Panel:
             self.s.bump()
             self.s.event(actor, f"删除域名 {domain}")
         self.cf.drop(domain)
+
+    def undo(self, domain, raw, actor):
+        """Back to the settings before one change. This is a change like any other, so it can be taken back too."""
+        number = c.clean_int(raw.get("id"), 1, 2**60, "记录编号")
+        with LOCK:
+            self.site(domain)
+            old = self.history.before(domain, number)
+            if not old:
+                raise ApiError(404, "这条记录已经没有了，请刷新页面")
+            return self.save_site(old, actor, domain)
+
+    def speed(self, domain, span, kind):
+        hours = {"24h": 24, "7d": 168}.get(span)
+        if not hours or kind not in cdn_speed.KINDS:
+            raise ApiError(400, "时间范围不对")
+        self.site(domain)
+        names = {n["id"]: n["name"] for n in self.s.all("SELECT id,name FROM nodes")}
+        with self.s.reader() as read:
+            return {**cdn_speed.view(read, domain, hours, kind, names), "now": now(), "keep_days": KEEP_LOGS // 86400}
+
+    def wp(self, domain):
+        """What the card about WordPress shows: whether this looks like one, and how much the cache does"""
+        site = self.site(domain)
+        with self.s.reader() as read:
+            found = read("SELECT 1 FROM requests WHERE domain=? AND ts>=? AND status<400 AND path LIKE '/wp-%' LIMIT 1", domain, now() - KEEP_LOGS)
+            pages = cdn_speed.share(read, domain)
+        old = [n["name"] for n in self.s.all("SELECT * FROM nodes WHERE token_hash IS NOT NULL") if cdn_graph.Graphs.version(n) < WP_JOBS]
+        return {"wordpress": bool(found), "on": site["options"]["wp_page"], "pages": pages["n"], "hits": pages["h"], "old": old}
 
     def purge(self, domain, actor):
         with LOCK:
@@ -719,7 +761,7 @@ class Panel:
         nodes = {str(n["id"]): n for n in self.s.all("SELECT * FROM nodes")}
         return [{"ts": j["ts"], "kind": j["kind"], "paths": json.loads(j["paths"]),
                  "done": [{"node": nodes[i]["name"], **r} for i, r in json.loads(j["done"]).items() if i in nodes],
-                 "waiting": [] if j["kind"] == "all" else [n["name"] for i, n in nodes.items() if n["token_hash"] and n["created"] <= j["ts"] and i not in json.loads(j["done"])]}
+                 "waiting": [] if j["kind"] == "all" else [n["name"] for i, n in nodes.items() if (j["kind"] != "pages" or cdn_graph.Graphs.version(n) >= WP_JOBS) and n["token_hash"] and n["created"] <= j["ts"] and i not in json.loads(j["done"])]}
                 for j in self.s.all("SELECT * FROM jobs WHERE domain=? ORDER BY id DESC LIMIT 20", domain)]
 
     def dev_mode(self, domain, on, actor):
@@ -1005,7 +1047,7 @@ class Panel:
         self._job_results(node, body.get("jobs") or {})
         resp["jobs"] = [{"id": j["id"], "domain": j["domain"], "kind": j["kind"], "paths": json.loads(j["paths"])} for j in
                         self.s.all("SELECT * FROM jobs WHERE kind<>'all' AND ts>=? AND ts>? ORDER BY id", node["created"], now() - 14 * 86400)
-                        if str(node["id"]) not in json.loads(j["done"])][:20]
+                        if str(node["id"]) not in json.loads(j["done"]) and (j["kind"] != "pages" or cdn_graph.Graphs.version(node) >= WP_JOBS)][:20]
         for d, how in (body.get("gone_done") or {}).items():
             if self.s.one("SELECT 1 FROM gone WHERE domain=? AND node=?", str(d), node["id"]):
                 self.s.run("DELETE FROM gone WHERE domain=? AND node=?", str(d), node["id"])
@@ -1059,6 +1101,32 @@ class Panel:
                 continue
         self.s.db.executemany("INSERT INTO requests(ts,node,domain,ip,method,path,query,status,bytes,ms,cache,ref,ua,act,blocked,proto,bot,page) "
                               f"VALUES({','.join('?' * 18)})", out)
+        self._wp_changed(out)
+
+    def _wp_changed(self, rows):
+        """Someone saved something in WordPress: its pages leave the cache of every node, its files stay."""
+        cached = None
+        for domain in {r[2] for r in rows if r[4] in ("POST", "PUT", "PATCH", "DELETE") or "/wp-admin/" in r[5]}:
+            if cached is None:
+                cached = {s["domain"] for s in self.s.sites() if s["options"]["wp_page"]}
+            if domain in cached and any(self._wp_edit(r) for r in rows if r[2] == domain):
+                self.s.run("INSERT INTO jobs(ts,domain,kind,paths,done) VALUES(?,?,'pages','[]','{}')", now(), domain)
+
+    def _wp_edit(self, row):
+        _, _, domain, ip, method, path, query, status = row[:8]
+        if method == "GET":  # links in the list of posts: move to the bin, take back, several at once
+            if not (status == 302 and WP_FORM.search(path) and re.search(r"(^|&)action2?=(trash|untrash|delete|edit)(&|$)", query)):
+                return False
+        elif method not in ("POST", "PUT", "PATCH", "DELETE"):
+            return False
+        if method != "GET" and 200 <= status < 300 and WP_API.search(path if "/wp-json/" in path else query):
+            return not re.search(r"/autosaves/?(&|$)", path + "&" + query)
+        # forms answer 302 to everybody, also to strangers who are sent to the login page: only count people who could open the back office
+        return bool(200 <= status < 400 and (WP_FORM.search(path) or path.endswith("/wp-admin/admin-ajax.php") and status == 200) and self.s.one(
+            "SELECT 1 FROM requests WHERE domain=? AND ts>=? AND ip=? AND method='GET' AND status=200 AND "
+            + ("(path LIKE '%/wp-admin/post.php' OR path LIKE '%/wp-admin/post-new.php' OR path LIKE '%/wp-admin/edit.php' OR path LIKE '%/wp-admin/nav-menus.php' "
+               "OR path LIKE '%/wp-admin/themes.php' OR path LIKE '%/wp-admin/widgets.php' OR path LIKE '%/wp-admin/options-%.php' OR path LIKE '%/wp-admin/')" if WP_FORM.search(path) else "path LIKE '%/wp-admin/customize.php'")
+            + " LIMIT 1", domain, now() - (86400 if WP_FORM.search(path) else 900), ip))
 
     def _traffic(self, node_id, batch, known):
         self._requests(node_id, batch.get("rows") or [], known)
@@ -1392,7 +1460,7 @@ class Panel:
 
 # ---------- HTTP ----------
 STATIC = {"/": ("web/index.html", "text/html"), "/app.js": ("web/app.js", "text/javascript"), "/canvas.js": ("web/canvas.js", "text/javascript"), "/theme.js": ("web/theme.js", "text/javascript"),
-          "/style.css": ("web/style.css", "text/css"), "/icon.svg": ("web/icon.svg", "image/svg+xml"),
+          "/style.css": ("web/style.css", "text/css"), "/sw.js": ("web/sw.js", "text/javascript"), "/icon.svg": ("web/icon.svg", "image/svg+xml"),
           "/cdn_agent.py": ("cdn_agent.py", "text/plain"), "/cdn_common.py": ("cdn_common.py", "text/plain"),
           "/cdn-panel.sh": ("install.sh", "text/plain")}
 STATIC |= {f"/{f}": (f"web/{f}", "image/webp") for f in sorted(os.listdir(os.path.join(HERE, "web"))) if re.fullmatch(r"guide-[a-z0-9-]+\.webp", f)}
@@ -1422,17 +1490,29 @@ class Files:
         if path == "/":
             for p in PAGE:
                 data = data.replace(f'"{p}"'.encode(), f'"{p}?v={self.get(p)[2]}"'.encode())
+            data = data.replace(b'data-build=""', f'data-build="{hashlib.sha256(data).hexdigest()[:16]}"'.encode())
         new = data, gzip.compress(data, 9, mtime=0) if ctype != "image/webp" else None, hashlib.sha256(data).hexdigest()[:16]
         self.kept[path] = (mark, new)
         return new
 
 
+    def build(self):
+        """Names the page as it is now, so that one opened before an update can tell."""
+        return re.search(rb'data-build="(\w*)"', self.get("/")[0])[1].decode()
+
+
 class Handler(BaseHTTPRequestHandler):
+    wbufsize = 1 << 16  # head and body of an answer leave together: to a browser far away that saves a whole round trip
     protocol_version, server_version, sys_version, timeout = "HTTP/1.1", "cdn-panel", "", 30
     panel, files = None, Files()
 
     def log_message(self, *args):
         pass
+
+    def handle_expect_100(self):
+        done = super().handle_expect_100()
+        self.wfile.flush()  # the other side waits for this before it sends the rest
+        return done
 
     def zips(self):
         """Does the other side take compressed answers? Nodes and curl do not ask for them."""
@@ -1614,7 +1694,7 @@ class Handler(BaseHTTPRequestHandler):
         match (method, *parts):
             case ("GET", "overview"):
                 domain = query.get("domain", [None])[0]
-                return self.send(200, p.overview(query.get("range", ["24h"])[0], domain))
+                return self.send(200, {**p.overview(query.get("range", ["24h"])[0], domain), "build": self.files.build()})
             case ("GET", "events"):
                 return self.send(200, p.s.all("SELECT ts,actor,text FROM events ORDER BY id DESC LIMIT 200"))
             case ("POST", "logout"):
@@ -1744,6 +1824,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, p.logs(domain, {k: v[0] for k, v in query.items()}))
             case ("GET", "sites", domain, "stats"):
                 return self.send(200, p.stats(domain, query.get("range", ["24h"])[0], query.get("who", ["all"])[0]))
+            case ("GET", "sites", domain, "speed"):
+                return self.send(200, p.speed(domain, query.get("range", ["24h"])[0], query.get("kind", ["page"])[0]))
+            case ("GET", "sites", domain, "wp"):
+                return self.send(200, p.wp(domain))
+            case ("GET", "sites", domain, "history"):
+                p.site(domain)
+                return self.send(200, p.history.view(domain))
+            case ("POST", "sites", domain, "undo"):
+                p.undo(domain, data, actor)
             case ("GET", "sites", domain, "jobs"):
                 return self.send(200, p.jobs(domain))
             case ("POST", "sites", domain, "jobs"):

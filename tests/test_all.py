@@ -1894,5 +1894,102 @@ class Test(unittest.TestCase):
         for span, n in (("24h", 24), ("7d", 168), ("30d", 30)):
             o = self.panel.overview(span); self.assertIn(len(o["series"]), (n, n + 1)); self.assertEqual(sum(r["req"] for r in o["series"]), 5, span)
 
+    def test_shell(self):
+        """The page is kept by a service worker, and an open page learns that the panel was updated."""
+        ck = self.login(); s, data, h = self.req("GET", "/sw.js", Accept_Encoding="gzip")
+        self.assertEqual((s, h["Cache-Control"]), (200, "no-store")); self.assertIn("javascript", h["Content-Type"])
+        build = lambda: re.search(r'data-build="(\w+)"', self.req("GET", "/")[1].decode())[1]
+        one = build(); self.assertEqual(self.req("GET", "/api/overview?range=24h", cookie=ck)[1]["build"], one)
+        files = P.Files(); self.assertEqual(files.build(), one)
+        self.assertIn("X-CDN-Panel", (ROOT / "web/app.js").read_text()); self.assertNotIn("/api", re.sub(r"//.*|/\*.*?\*/", "", (ROOT / "web/sw.js").read_text(), flags=re.S))
+        asked = []; up = self.panel.updater if hasattr(self.panel, "updater") else None
+        if up and hasattr(up, "ask"): up.ask = lambda *a: asked.append(1)
+        self.req("GET", "/api/overview?range=24h", cookie=ck); self.assertFalse(asked)
+
+    def test_wp_pages(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); url = "/api/sites/a.example.com"
+        off = C.render_site(SITE, True); self.assertNotIn("cdn_wp", off)
+        for v in (-1, 61, 7200, "x", True): self.assertEqual(self.req("PUT", url, {"options": {"wp_page": v}}, ck)[0], 400, v)
+        self.assertEqual(self.req("PUT", url, {"options": {"wp_page": 600}}, ck)[0], 200)
+        on = C.render_site(self.panel.site("a.example.com"), True); part = on[on.index(C.WP_PAGE):]
+        for x in ("proxy_cache_valid 200 600s;", '"w${cdn_phone}1|$host$request_uri"', "proxy_cache_bypass $cdn_wp_own $cdn_wp_args $http_authorization;", "proxy_no_cache $cdn_wp_vary $cdn_wp_own $cdn_wp_args $http_authorization;"): self.assertIn(x, part)
+        self.assertLess(on.index("^/wp-(content"), on.index(C.WP_PAGE)); self.assertEqual(on.count("{") - on.count("}"), off.count("{") - off.count("}"))
+        self.assertIn("X-Cache DEV", C.render_site({**self.panel.site("a.example.com"), "options": {"wp_page": 600, "dev_until": 2**39}}, True).split(C.WP_PAGE)[1])
+        for m in ("$cdn_wp_own", "$cdn_wp_args", "$cdn_phone", "$cdn_wp_vary"): self.assertEqual(C.http_conf().count(f" {m} {{"), 1)
+        page = lambda p: bool(re.search(C.WP_PAGE, p))
+        for p in ("/", "/hello/", "/2026/12/a", "/关于/", "/index.php/2026/a/", "/a/page.html", "/v1.2/", "/feedback/", "/cartoon/", "/user-guide/"): self.assertTrue(page(p), p)
+        for p in ("/wp-admin/", "/wp-login.php", "/x/wp-json/a", "/xmlrpc.php", "/cart/", "/cart", "/my-account/o/", "/feed/", "/a/feed", "/s.xml", "/.well-known/x", "/a/.env", "/wp-content/u/a.mp4", "/index.php/a.json"): self.assertFalse(page(p), p)
+
+    def test_wp_clears_itself(self):
+        """Saving in the back office clears the pages; strangers and the noise of an open editor do not."""
+        self.panel.save_site(SITE, "t"); self.panel.save_site({**SITE, "domain": "b.example.com"}, "t"); self.panel.save_site({"options": {"wp_page": 300}}, "t", "a.example.com")
+        def go(method, path, status, ip="203.0.113.5", query="", domain="a.example.com"):
+            self.store.run("DELETE FROM jobs"); self.panel._requests(1, [[time.time(), domain, ip, method, path, query, status, 10, 1, "", "", "Mozilla/5.0", "", 0, "HTTP/2.0"]], {"a.example.com", "b.example.com"})
+            return [j["kind"] for j in self.store.all("SELECT * FROM jobs")]
+        yes = ["pages"]
+        for m, p, s, q in (("POST", "/wp-json/wp/v2/posts/12", 200, "_locale=user"), ("POST", "/blog/wp-json/wp/v2/pages", 201, ""), ("PUT", "/wp-json/wp/v2/global-styles/9", 200, ""), ("DELETE", "/wp-json/wp/v2/posts/12", 200, ""),
+                           ("POST", "/index.php", 200, "rest_route=/wp/v2/posts/12&_locale=user"), ("POST", "/wp-json/wc/v3/products/4", 200, "")): self.assertEqual(go(m, p, s, query=q), yes, p + q)
+        for m, p, s, q in (("POST", "/wp-json/wp/v2/posts/12", 401, ""), ("GET", "/wp-json/wp/v2/posts/12", 200, ""), ("POST", "/wp-json/wp/v2/posts/12/autosaves", 200, "_locale=user"), ("POST", "/index.php", 200, "rest_route=/wp/v2/posts/12/autosaves&x=1"),
+                           ("POST", "/wp-json/wp/v2/users/me", 200, ""), ("POST", "/wp-json/wp/v2/media", 201, ""), ("POST", "/xmlrpc.php", 200, ""), ("POST", "/wp-comments-post.php", 302, "")): self.assertEqual(go(m, p, s, query=q), [], p + q)
+        # a form is answered with 302 for strangers too
+        self.assertEqual(go("POST", "/wp-admin/post.php", 302), []); self.assertEqual(go("GET", "/wp-admin/post.php", 302, query="post=1&action=trash"), [])
+        go("GET", "/wp-admin/", 302); self.assertEqual(go("POST", "/wp-admin/post.php", 302), [])
+        go("GET", "/wp-admin/edit.php", 200)
+        self.assertEqual(go("POST", "/wp-admin/post.php", 302), yes); self.assertEqual(go("GET", "/wp-admin/post.php", 302, query="post=1&action=trash&_wpnonce=***"), yes)
+        self.assertEqual(go("POST", "/wp-admin/post.php", 302, ip="203.0.113.6"), []); self.assertEqual(go("POST", "/wp-admin/admin-ajax.php", 200), [])
+        go("GET", "/wp-admin/customize.php", 200); self.assertEqual(go("POST", "/wp-admin/admin-ajax.php", 200), yes)
+        self.assertEqual(go("POST", "/wp-json/wp/v2/posts/12", 200, domain="b.example.com"), [])  # not switched on there
+
+    def test_wp_job_on_the_node(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); self.panel.save_site({"options": {"wp_page": 300}}, "t", "a.example.com"); r1, n1 = self.node("one", "192.0.2.1"); n1.issuer.request = lambda d: None
+        A.CACHE = str(r1 / "cache")
+        def put(name, key):
+            f = Path(A.CACHE) / "a" / name; f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(b"\x05\0\0\xff\nKEY: " + key.encode() + b"\nHTTP/1.1 200 OK\r\n\r\nbody"); return f
+        keep = [put("1", "v1|a.example.com/a.css"), put("2", "w1|b.example.com/"), put("3", "v1|a.example.com/page/")]; gone = [put("4", "w1|a.example.com/"), put("5", "wm1|a.example.com/x/"), put("6", "w3|a.example.com/?p=1")]
+        with self.panel.s.reader() as read: self.assertEqual(P.cdn_speed.share(read, "a.example.com"), {"n": 0, "h": 0})
+        job = lambda: self.store.run("INSERT INTO jobs(ts,domain,kind,paths,done) VALUES(?,?,'pages','[]','{}')", P.now(), "a.example.com")
+        real = P.WP_JOBS
+        try:
+            P.WP_JOBS = (99, 0, 0); job(); n1.sync(); n1.sync(); self.assertFalse(n1.jobs.queue)  # an older program would never answer
+            self.assertEqual(self.req("GET", "/api/sites/a.example.com/jobs", cookie=ck)[1][0]["waiting"], []); self.assertEqual(self.req("GET", "/api/sites/a.example.com/wp", cookie=ck)[1]["old"], ["one"])
+            P.WP_JOBS = (1, 0, 0); n1.sync()
+        finally: P.WP_JOBS = real
+        while n1.jobs.step(): pass
+        self.assertTrue(all(f.exists() for f in keep)); self.assertFalse(any(f.exists() for f in gone))
+
+    def test_speed(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); self.panel.add_node({"name": "one", "ip": "192.0.2.1"}, "t"); url = "/api/sites/a.example.com/speed"
+        row = lambda path, ms, cache="", ua="Mozilla/5.0 (X11) Chrome/131.0", status=200, ago=60, act="", blocked=0: [time.time() - ago, "a.example.com", "203.0.113.5", "GET", path, "", status, 1000, ms, cache, "", ua, act, blocked, "HTTP/2.0"]
+        rows = [row("/", i * 10, "HIT") for i in range(1, 9)] + [row("/slow/", 1000 + i, "MISS") for i in range(6)] + [row("/rare/", 90000)] + [row("/", 5, ua="curl/8.0"), row("/x", 7, status=500), row("/ws", 99999, status=101), row("/.env", 1, act="waf-file", blocked=1, status=403)]
+        rows += [row("/a.css", 3, "HIT") for _ in range(5)] + [row("/api/x", 400) for _ in range(5)]
+        self.panel._requests(1, rows, {"a.example.com"})
+        r = self.req("GET", url + "?range=24h&kind=page", cookie=ck)[1]
+        self.assertEqual((r["n"], r["mid"], r["slow"], r["hits"], r["hit"], r["miss"]), (15, 80, 1005, 8, 40, 1003))
+        self.assertEqual([(p["path"], p["n"], p["mid"]) for p in r["paths"]], [("/slow/", 6, 1002), ("/", 8, 40)]); self.assertEqual([(n["node"], n["n"]) for n in r["nodes"]], [("one", 15)])
+        self.assertEqual((len(r["series"]), sum(s["n"] for s in r["series"])), (24, 15)); last = [s for s in r["series"] if s["n"]][-1]; self.assertGreaterEqual(last["b"], 0)
+        f = self.req("GET", url + "?range=7d&kind=file", cookie=ck)[1]; self.assertEqual([p["path"] for p in f["paths"]], ["/api/x", "/a.css"]); self.assertIn(len(f["series"]), (7, 8)); self.assertEqual(sum(s["n"] for s in f["series"]), f["n"])
+        self.assertEqual(self.req("GET", url + "?range=1y", cookie=ck)[0], 400); self.assertEqual(self.req("GET", url + "?kind=x", cookie=ck)[0], 400); self.assertEqual(self.req("GET", url)[0], 401); self.assertEqual(self.req("GET", "/api/sites/none.example.com/speed", cookie=ck)[0], 404)
+        self.panel.save_site({**SITE, "domain": "b.example.com"}, "t"); e = self.req("GET", "/api/sites/b.example.com/speed", cookie=ck)[1]; self.assertEqual((e["n"], e["mid"], e["paths"], e["nodes"]), (0, None, [], []))
+
+    def test_history(self):
+        ck = self.login(); self.panel.save_site(SITE, "t"); url = "/api/sites/a.example.com"; put = lambda b: self.req("PUT", url, b, ck)[0]; site = lambda: self.panel.site("a.example.com")
+        look = lambda: self.req("GET", url + "/history", cookie=ck)[1]; undo = lambda n: self.req("POST", url + "/undo", {"id": n}, ck)[0]
+        self.assertEqual(look(), []); first = site()
+        put({"options": {"waf": "block", "req_headers": [{"name": "X-Key", "value": "very-secret"}]}}); put({"cache_days": 9, "origin_host": "198.51.100.6"}); put({"cache_days": 9})
+        self.req("POST", url + "/dev", {"on": True}, ck); self.req("POST", url + "/purge", {}, ck)
+        rows = look(); self.assertEqual([[c["name"] for c in r["changes"]] for r in rows], [["源站地址", "缓存天数"], ["WAF 防火墙", "请求头"]])
+        self.assertEqual(rows[0]["changes"][1], {"name": "缓存天数", "from": "7 天", "to": "9 天"}); self.assertEqual(rows[1]["changes"][0], {"name": "WAF 防火墙", "from": "只记录", "to": "拦截"}); self.assertNotIn("very-secret", json.dumps(rows))
+        self.assertIn("缓存天数", self.store.one("SELECT text FROM events WHERE text LIKE '修改域名%缓存%' ORDER BY id DESC")["text"])
+        version = site()["cache_version"]; self.assertEqual(undo(rows[1]["id"]), 200); now = site()
+        self.assertEqual((now["cache_days"], now["origin_host"], now["options"]["waf"], now["options"]["req_headers"]), (7, first["origin_host"], "log", []))
+        self.assertEqual(now["cache_version"], version); self.assertGreater(now["options"]["dev_until"], time.time())  # going back does not bring old files back
+        self.assertEqual(undo(look()[0]["id"]), 200); self.assertEqual((site()["cache_days"], site()["options"]["waf"], site()["options"]["req_headers"][0]["value"]), (9, "block", "very-secret"))
+        self.panel.save_site({**SITE, "domain": "b.example.com"}, "t"); self.assertEqual(self.req("POST", "/api/sites/b.example.com/undo", {"id": rows[0]["id"]}, ck)[0], 404)
+        for b in ({}, {"id": 0}, {"id": "x"}, {"id": 999}): self.assertIn(self.req("POST", url + "/undo", b, ck)[0], (400, 404))
+        self.assertEqual(self.req("POST", "/api/batch", {"domains": ["a.example.com", "b.example.com"], "action": "set", "set": {"login_limit": 5}}, ck)[0], 200)
+        self.assertEqual([look()[0]["changes"], self.req("GET", "/api/sites/b.example.com/history", cookie=ck)[1][0]["changes"]], [[{"name": "每分钟登录次数", "from": "不限制", "to": "5"}]] * 2)
+        for i in range(35): self.panel.save_site({"cache_days": 10 + i}, "t", "a.example.com")
+        self.assertEqual(len(look()), 30); self.panel.delete_site("a.example.com", "t"); self.assertEqual(self.store.one("SELECT count(*) n FROM history WHERE domain='a.example.com'")["n"], 0)
+
 if __name__ == "__main__":
     unittest.main()

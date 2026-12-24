@@ -232,7 +232,7 @@ class Health(threading.Thread):
         v = self.p.updater.latest
         if "version" not in v:
             return None  # not looked up yet, or GitHub cannot be reached
-        new = self.p.updater.view()
+        new = self.p.updater.view(ask=False)  # a page must never wait for GitHub
         if not new["available"] or off(v["version"]):
             return []
         return [{"level": "tip", "keys": [v["version"]], "title": f"面板可以更新到 {v['version']}", "why": f"现在用的是 {new['version']}。更新时网站照常访问。", "do": [{"t": "去更新", "to": "#/account"}]}]

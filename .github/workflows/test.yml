@@ -9,8 +9,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -S warning -e SC1111 install.sh install-node.sh deploy/install-panel.sh
-      - run: node --check web/app.js && node --check web/canvas.js && node --check web/theme.js
+      - run: node --check web/app.js && node --check web/canvas.js && node --check web/theme.js && node --check web/sw.js
       - run: /usr/bin/python3 -B -m unittest tests.test_all
+  # the oldest and the newest nginx that a node may have
+  cache:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "debian:12", "debian:13"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD:/repo:ro" ${{ matrix.image }} bash -c 'apt-get update -q >/dev/null && apt-get install -y -q nginx openssl python3 >/dev/null && nginx -v && python3 -B /repo/tests/cache_test.py'
   # in containers, because the machine itself may have programs of its own on ports 80 and 443
   install:
     strategy:

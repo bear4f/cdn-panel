@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.10.1"  # same as the VERSION file
+VERSION = "1.11.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -81,11 +81,16 @@ def clean_bool(value):
 
 
 # ---------- optional features of one site ----------
+# Addresses of WordPress that show the same page to everyone who is not signed in. Left out: the back office, the API, feeds,
+# everything with a file name, and the pages shops and member themes make for one person.
+WP_PAGE = (r"^/(?!(.*/)?(wp-(admin|includes|content|json|login|cron|signup|activate|mail)|cart|checkout|my-account|account|user|users|member|members|profile"
+           r"|dashboard|login|logout|register|signin|signup|search|feed|embed)([/.]|$))(?!(.*/)?\.)(.*/)?([^/.]*|[^/]*\.html?|index\.php(/[^.]*)?)$")
+WP_TTL = (0, 60, 300, 600, 1800, 3600)
 ACTIONS = ("redirect301", "redirect302", "cache", "bypass", "block")
 BROWSER_TTL = (0, 3600, 14400, 86400, 604800, 2592000)
 DEFAULTS = {
     "hsts_days": 0, "upgrade_insecure": False,
-    "ignore_query": False, "browser_ttl": 0, "dev_until": 0,
+    "ignore_query": False, "browser_ttl": 0, "wp_page": 0, "dev_until": 0,
     "ip_allow": [], "ip_deny": [], "ua_deny": [],
     "hotlink": False, "hotlink_allow": [], "hotlink_empty": True,
     "waf": "log", "waf_skip": [], "limits": [],
@@ -347,6 +352,9 @@ def clean_options(raw):
     o["browser_ttl"] = clean_int(o["browser_ttl"], 0, 2592000, "浏览器缓存时长")
     if o["browser_ttl"] not in BROWSER_TTL:
         raise ValueError("浏览器缓存时长不在可选范围")
+    o["wp_page"] = clean_int(o["wp_page"], 0, 3600, "网页缓存时长")
+    if o["wp_page"] not in WP_TTL:
+        raise ValueError("网页缓存时长不在可选范围")
     o["dev_until"] = clean_int(o["dev_until"], 0, 2**40, "开发模式时间")
     o["ip_allow"] = clean_list(o["ip_allow"], clean_net, 500, "IP 白名单")
     o["ip_deny"] = clean_list(o["ip_deny"], clean_net, 500, "IP 黑名单")
@@ -432,6 +440,12 @@ map $http_cookie $cdn_login {{ default 0; "~*(logged_in|postpass|comment_author|
 # Origins are always asked for uncompressed files, so one copy serves every browser whatever encodings it accepts.
 # A response that varies by anything else (device, language...) is not stored, because one copy would be wrong for some visitors.
 map $upstream_http_vary $cdn_vary {{ default 1; "" 0; "~*^[ ,]*accept-encoding[ ,]*$" 0; }}
+# WordPress pages: visitors with any cookie that makes a page personal, and addresses with unusual parameters, always reach the origin.
+# Many themes send another page to phones (wp_is_mobile looks for the same words), so there are two copies.
+map $http_cookie $cdn_wp_own {{ default $cdn_login; "~*(cart|wp-|wordpress_|wp_|member|account|currency)" 1; }}
+map $args $cdn_wp_args {{ default 1; "" 0; "~^((p|page_id|cat|paged|page|tag|author|m|cpage)=[0-9A-Za-z_%-]*(&|$))+$" 0; }}
+map $http_user_agent $cdn_phone {{ default ""; "~(Mobile|Android|Silk/|Kindle|BlackBerry|Opera Mini|Opera Mobi)" m; }}
+map $upstream_http_vary $cdn_wp_vary {{ default 1; "~*^[ ,]*((accept-encoding|cookie|user-agent)[ ,]*)*$" 0; }}
 """
 
 LOCAL = ("10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16")
@@ -1118,17 +1132,19 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
     }}
 """)
 
-    def cached(match, valid, page=False):
+    def cached(match, valid, page=False, wp=False):
         if dev:
             return f"    location {match} {{\n{proxy}{headers}\n        add_header X-Cache DEV always;{target}"
         ttl = f"\n        expires {o['browser_ttl']}s;" if o["browser_ttl"] and not page else ""
-        skip = "\n        proxy_cache_bypass $cdn_login $http_authorization;" if page else ""
-        skip += f"\n        proxy_ignore_headers Vary;\n        proxy_no_cache $cdn_vary{' $cdn_login $http_authorization' if page else ''};"
+        own = " $cdn_wp_own $cdn_wp_args $http_authorization" if wp else " $cdn_login $http_authorization" if page else ""
+        skip = f"\n        proxy_cache_bypass{own};" if own else ""
+        skip += f"\n        proxy_ignore_headers Vary;\n        proxy_no_cache {'$cdn_wp_vary' if wp else '$cdn_vary'}{own};"
+        kind = "w${cdn_phone}" if wp else "v"  # pages of WordPress are cleared on their own after every change
         return f"""    location {match} {{
 {proxy}
         proxy_set_header Accept-Encoding "";
         proxy_cache cdn;
-        proxy_cache_key "v{site['cache_version']}|$host{'$uri' if o['ignore_query'] and not page else '$request_uri'}";
+        proxy_cache_key "{kind}{site['cache_version']}|$host{'$uri' if o['ignore_query'] and not page else '$request_uri'}";
         proxy_cache_valid 200 {valid};
         proxy_cache_lock on;
         proxy_cache_use_stale error timeout updating http_502 http_503 http_504;{skip}{ttl}{headers}
@@ -1152,5 +1168,7 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
     pattern = PROFILES[site["cache_profile"]]
     if pattern:
         out.append(cached(f'~* "{pattern}"', f"{site['cache_days']}d"))
+    if o["wp_page"]:
+        out.append(cached(f'~ "{WP_PAGE}"', f"{o['wp_page']}s", page=True, wp=True))
     out.append(f"    location / {{\n{plain}}}\n")
     return "\n".join(out)

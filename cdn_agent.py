@@ -4,6 +4,7 @@ nginx (with rollback), and reports health and traffic. Runs as root."""
 import ast
 import base64
 import calendar
+import contextlib
 import glob
 import gzip
 import hashlib
@@ -596,10 +597,16 @@ def purge(jobs):
     for j in jobs:
         for p in j["paths"]:
             wanted += [(j["id"], j["domain"], j["kind"], x) for x in {p, unquote(p), quote(unquote(p), safe="/~!@$&'()*+,;=:")}]
+    pages = [(j["id"], j["domain"] + "/") for j in jobs if j["kind"] == "pages"]  # all pages of a WordPress site, none of its files
     for base, _, names in os.walk(CACHE):
         for name in names:
             path = os.path.join(base, name)
-            key = cache_key(path).partition("|")[2]
+            group, _, key = cache_key(path).partition("|")
+            if group.startswith("w") and (job := next((i for i, start in pages if key.startswith(start)), None)) is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+                    count[job] += 1
+                continue
             for job, domain, kind, want in wanted:
                 if key.startswith(domain + "/"):
                     have = key[len(domain):]
@@ -651,7 +658,7 @@ class Jobs(threading.Thread):
         with self.lock:
             for j in jobs:
                 job = {"id": int(j["id"]), "domain": c.clean_domain(j["domain"]), "kind": j["kind"], "paths": [str(p) for p in j["paths"]][:100]}
-                if job["id"] not in self.seen and job["kind"] in ("url", "prefix", "warm"):
+                if job["id"] not in self.seen and job["kind"] in ("url", "prefix", "warm", "pages"):
                     self.seen.add(job["id"])
                     self.queue.append(job)
                     new = True
