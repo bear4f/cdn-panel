@@ -6,8 +6,9 @@ Rules, in order:
     If traffic is the only thing wrong with every node, the one with most left keeps serving.
  2. A new node is only a backup until it has been measured for a day (one evening peak included).
  3. Nodes are ranked by measured cost, never by country: latency to the three mainland carriers
-    plus a penalty for loss, taken from the worse hours of the last days, plus the extra
-    time that node needs to reach the site's origin.
+    plus a penalty for loss, taken from the worse hours of the last days, plus a share of the extra
+    time that node needs to reach the site's origin: opening a page takes TRIPS round trips between
+    the visitor and the node, but only one fetch from the origin.
  4. The best node serves; a second one joins only when it is nearly as good. The rest are backups.
  5. A node already in use is kept unless another is clearly better, so DNS does not flap.
 The numbers come from the page; their defaults are in cdn_common.TUNE["plan"].
@@ -17,6 +18,7 @@ nodes. Rule 1 holds for every way: when no chosen node works, the others step in
 import cdn_common as c
 
 RULE = c.tune()["plan"]
+TRIPS = 5  # connect, TLS, request and the rest of the page; agrees with measurements from 280 places in the mainland
 CUT = {"n": 90, "unit": "%"}
 SPENT = "流量用到了设定值"
 WAYS = {"auto": "综合最快", "near": "离大陆最近", "pick": "自己指定"}
@@ -85,6 +87,16 @@ def _cost(targets, penalty):
     return 2000 if ms is None else ms + loss * penalty
 
 
+def fetch(ms):
+    """One request to the origin. The health check opens a new connection, about two round trips; visitors mostly find a warm one."""
+    return ms / 2
+
+
+def opening(near, far):
+    """Estimated milliseconds until a new visitor has the page, None while something is unknown."""
+    return None if near is None or far is None else round(TRIPS * near + fetch(far))
+
+
 def blocked(node, domain, any_cert, any_origin):
     """Why this node cannot serve the domain now, or None."""
     if not node["joined"]:
@@ -137,8 +149,8 @@ def _choose(pool, used, rule):
 
 
 def plan(domain, dns_ips, nodes, rule=RULE, way=AUTO):
-    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why,near,far}], lost: none of the chosen nodes works}
-    near: score of the lines to the mainland, far: milliseconds to the origin; both only explain the cost"""
+    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why,near,far,open}], lost: none of the chosen nodes works}
+    near: score of the lines to the mainland, far: milliseconds to the origin; open: estimated milliseconds to open a page; these only explain the cost"""
     any_cert = any(domain in n["certs"] for n in nodes if n["online"])
     any_origin = any(origin_ok(n["health"][domain]) for n in nodes if n["online"] and domain in n["health"])
     ready, rows = [], []
@@ -146,6 +158,7 @@ def plan(domain, dns_ips, nodes, rule=RULE, way=AUTO):
         why = blocked(n, domain, any_cert, any_origin)
         q = n.get("quality") or {}
         item = {"id": n["id"], "name": n["name"], "ip": n["ip"], "role": "off" if why else "backup", "why": why, "cost": None, "near": q.get("score"), "far": q.get("origin", {}).get(domain)}
+        item["open"] = opening(item["near"], item["far"])
         rows.append(item)
         if not why:
             ready.append((n, q, item))
@@ -159,14 +172,13 @@ def plan(domain, dns_ips, nodes, rule=RULE, way=AUTO):
     known = [] if way["mode"] == "near" else [q["origin"][domain] for _, q, _ in ready if domain in q.get("origin", {})]
     for n, q, item in ready:
         if q.get("score") is not None:
-            # a request is roughly two round trips in the health check, one on a warm connection
-            item["cost"] = q["score"] + (round((q["origin"][domain] - min(known)) / 2) if known and domain in q.get("origin", {}) else 0)
+            item["cost"] = q["score"] + (round(fetch(q["origin"][domain] - min(known)) / TRIPS) if known and domain in q.get("origin", {}) else 0)
         # a machine whose pings never work has been here long enough too, it just has no score
         item["mature"] = q.get("hours", 0) >= rule["mature"] or (q.get("score") is None and q.get("seen", 0) >= rule["mature"])
         item["used"] = n["ip"] in dns_ips
     items, order = [i for _, _, i in ready], {"active": 0, "backup": 1, "new": 2, "off": 3}
     chosen = [i for i in items if way["mode"] == "pick" and i["id"] in way["nodes"]]
-    done = lambda status, want: {"status": status, "want": want, "lost": way["mode"] == "pick" and not chosen, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why", "near", "far")} for i in
+    done = lambda status, want: {"status": status, "want": want, "lost": way["mode"] == "pick" and not chosen, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why", "near", "far", "open")} for i in
                                  sorted(rows, key=lambda i: (order[i["role"]], i["cost"] if i["cost"] is not None else 9999, i["id"]))]}
     if not items:
         return done("none", [])

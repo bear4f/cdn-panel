@@ -299,13 +299,14 @@ class Failover(threading.Thread):
         to = sorted(stay | set(swap))
         self.keep(domain, {**entry, "times": times + [int(at)], "moved": {"at": int(at), "from": first, "to": to, "why": why}})
         self.apply(token, path, down, [{"content": ip} for ip in swap])
+        self.seen(domain, to, now)
         name = lambda ip: mine[ip]["name"] if ip in mine else ip
         self.s.event("自动切换", f"{domain}：{why}，解析改为 {'、'.join(name(ip) for ip in to)}")
         self.p.dns.wake.set()
 
     def follow(self, token, domain, nodes, conf, at, entry):
         """No node is in trouble: point the domain at the faster nodes once the advice has proved steady."""
-        found, way, plan = self.p.dns.result.get(domain) or [], self.p.way(domain), None
+        found, way, plan = self.p.dns.view(domain)[0] or [], self.p.way(domain), None
         if conf["follow"] and way["mode"] != "pick" and found and set(found) <= {n["ip"] for n in nodes}:
             plan = rules.plan(domain, found, nodes, self.p.rules()[0]["plan"], way)
         # a node that is out of use is the business of the failover above, with its own settings
@@ -335,6 +336,11 @@ class Failover(threading.Thread):
         for r in old[len(new):]:
             self.call(token, "DELETE", f"{path}/{r['id']}")
 
+    def seen(self, domain, ips, records):
+        """Behind Cloudflare's proxy the addresses of the nodes never show up in DNS, so there is nothing to wait for."""
+        if not any(r.get("proxied") for r in records):
+            self.p.dns.expect(domain, ips)
+
     def home(self, token, domain, actor):
         entry = self.state().get(domain) or {}
         moved = entry.get("moved")
@@ -353,6 +359,7 @@ class Failover(threading.Thread):
         have = {r["content"] for r in now}
         self.apply(token, path, gone, [{"type": "A", "name": domain, **r} for ip, r in want.items() if ip not in have])
         self.keep(domain, {**entry, "moved": None})
+        self.seen(domain, want, list(want.values()))
         self.s.event(actor, f"{domain}：解析切回 {'、'.join(names[ip] for ip in want)}")
         self.p.dns.wake.set()
 
@@ -392,6 +399,7 @@ class Failover(threading.Thread):
         self.apply(token, path, [r for r in now if r["content"] not in want],
                    [{"type": "A", "name": domain, **like, "content": ip} for ip in want if ip not in ips])
         settle()
+        self.seen(domain, want, now)
         self.s.event(actor, f"{domain}：解析从 {'、'.join(sorted(names[ip] for ip in ips))} 改为 {'、'.join(names[ip] for ip in want)}")
         self.p.dns.wake.set()
         return True

@@ -562,6 +562,33 @@ class Test(unittest.TestCase):
         self.assertNotIn(ck.split("=")[1].encode(), dump)
         self.assertEqual(stat.S_IMODE(os.stat(TMP / "p.db").st_mode), 0o600)
 
+    def test_page_files(self):
+        """The page arrives compressed and is kept by the browser; answers of the API and programs for the nodes never are."""
+        import gzip
+        s, page, h = self.req("GET", "/", Accept_Encoding="gzip, br"); page = gzip.decompress(page).decode()
+        self.assertEqual((s, h["Content-Encoding"], h["Vary"], h["Cache-Control"]), (200, "gzip", "Accept-Encoding", "no-cache")); self.assertIn("正在打开面板", page)
+        links = re.findall(r'(?:src|href)="(/[^"]+)"', page); self.assertEqual({x.split("?")[0] for x in links}, set(P.PAGE))
+        for link in links:
+            s, data, h = self.req("GET", link, Accept_Encoding="gzip"); raw = (ROOT / P.STATIC[link.split("?")[0]][0]).read_bytes()
+            self.assertEqual((s, gzip.decompress(data)), (200, raw), link); self.assertIn("immutable", h["Cache-Control"]); self.assertLess(len(data), len(raw))
+            self.assertEqual(self.req("GET", link)[2]["Content-Encoding"], None); self.assertEqual(self.req("GET", link, Accept_Encoding="gzip;q=0")[2]["Content-Encoding"], None)
+            # an old or missing version is served, but not kept
+            for p in (link.split("?")[0], link.split("?")[0] + "?v=0"): self.assertEqual(self.req("GET", p)[2]["Cache-Control"], "no-cache")
+        s, data, h = self.req("GET", "/", Accept_Encoding="gzip"); tag = h["ETag"]
+        s, data, h = self.req("GET", "/", Accept_Encoding="gzip", If_None_Match='"x", W/' + tag); self.assertEqual((s, data, h["ETag"], h["Content-Length"]), (304, b"", tag, None))
+        self.assertEqual(self.req("GET", "/", If_None_Match=tag)[0], 200)  # that tag belongs to the compressed form
+        s, data, h = self.req("HEAD", "/", Accept_Encoding="gzip"); self.assertEqual((s, data), (200, b"")); self.assertGreater(int(h["Content-Length"]), 100)
+        for p in ("/cdn_agent.py", "/cdn_common.py", "/cdn-panel.sh"):
+            s, data, h = self.req("GET", p, Accept_Encoding="gzip"); self.assertEqual((s, h["Cache-Control"], h["Content-Encoding"], h["ETag"]), (200, "no-store", None, None))
+        # a changed file gets a new address at once
+        f, was = P.Files(), None; name = TMP / "changed.css"; name.write_text("a{}")
+        with mock.patch.dict(P.STATIC, {"/style.css": (str(name), "text/css")}):
+            was = f.get("/"); self.assertIs(f.get("/"), was); name.write_text("b{color:red}"); self.assertNotEqual(f.get("/")[0], was[0])
+        ck = self.login()
+        for i in range(30): self.panel.add_node({"name": f"n{i}", "ip": f"192.0.2.{i + 1}"}, "t")
+        s, data, h = self.req("GET", "/api/overview", cookie=ck, Accept_Encoding="gzip"); self.assertEqual((s, h["Cache-Control"], h["Content-Encoding"]), (200, "no-store", "gzip")); self.assertEqual(len(json.loads(gzip.decompress(data))["nodes"]), 30)
+        s, data, h = self.req("GET", "/api/overview", cookie=ck); self.assertEqual((len(data["nodes"]), h["Content-Encoding"]), (30, None))
+
     def test_rules(self):
         T = 1_800_000_000 // 3600 * 3600
         def rows(node, ms, loss=0, hours=30, origin=300, peak=None):
@@ -1114,12 +1141,15 @@ class Test(unittest.TestCase):
         R = P.rules
         def node(i, score, origin, **over): return {"id": i, "name": f"n{i}", "ip": f"ip{i}", "joined": True, "online": True, "error": None, "stats": {"nginx": True}, "certs": {"a.com": {}}, "health": {"a.com": {"code": 200}},
             "month": {"rx": 0, "tx": 0}, "limit_gb": 0, "quality": {"score": score, "hours": 72, "seen": 72, "origin": {"a.com": origin}, "isp": {}}, **over}
-        ns = [node(1, 60, 900), node(2, 150, 100), node(3, 170, 120)]
+        ns = [node(1, 60, 1500), node(2, 150, 100), node(3, 170, 120)]
         go = lambda dns, way, ns=ns: (lambda p: (p["status"], p["want"], p["lost"]))(R.plan("a.com", dns, ns, way=way))
         near, pick = {"mode": "near", "nodes": []}, lambda *ids: {"mode": "pick", "nodes": list(ids)}
-        # with the way to the origin counted n2 wins, without it n1
+        # with the way to the origin counted n2 wins, without it n1. A visitor's five round trips weigh more than one fetch
         self.assertEqual(R.plan("a.com", ["ip2"], ns), R.plan("a.com", ["ip2"], ns, way=R.AUTO)); self.assertIn("ip2", go([], R.AUTO)[1]); self.assertNotIn("ip1", go([], R.AUTO)[1])
-        self.assertEqual([(r["name"], r["near"], r["far"], r["cost"]) for r in R.plan("a.com", ["ip1"], ns)["rows"]], [("n2", 150, 100, 150), ("n3", 170, 120, 180), ("n1", 60, 900, 460)])
+        self.assertEqual([(r["name"], r["near"], r["far"], r["cost"]) for r in R.plan("a.com", ["ip1"], ns)["rows"]], [("n2", 150, 100, 150), ("n3", 170, 120, 172), ("n1", 60, 1500, 200)])
+        # measured for real: close to the visitors but far from the origin, against the other way round; near it wins by a lot and stays alone
+        pair = [node(1, 61, 646), node(2, 149, 71)]; p = R.plan("a.com", ["ip2"], pair); self.assertEqual(({r["name"]: r["open"] for r in p["rows"]}, p["rows"][0]["name"]), ({"n1": 628, "n2": 780}, "n1"))
+        self.assertEqual(R.plan("a.com", ["ip1"], pair)["status"], "ok"); self.assertEqual((R.opening(None, 5), R.opening(5, None), R.opening(100, 100)), (None, None, 550))
         self.assertEqual(go([], near), ("change", ["ip1"], False)); self.assertEqual(go(["ip1"], near)[0], "ok")
         # chosen by hand: exactly these, also a slow or a new one, more than the rules would take
         self.assertEqual(go(["ip2"], pick(3)), ("change", ["ip3"], False)); self.assertEqual(go(["ip3"], pick(3)), ("ok", ["ip3"], False))
@@ -1167,6 +1197,11 @@ class Test(unittest.TestCase):
         open_.discard(B1); self.assertIn("打不开", way("pick", B1, dns=True)[1]["error"]); self.assertEqual(ips(), [A1])
         open_.add(B1); self.assertEqual(way("pick", B1, dns=True)[1], {"changed": True, "error": ""}); self.assertEqual((ips(), {(r["ttl"], r["proxied"]) for r in dns.values()}), ([B1], {(300, False)}))
         self.assertEqual(self.req("POST", f"/api/sites/{d}/dns", {}, ck)[1], {"changed": False, "error": ""})
+        # resolvers still answer with the old address: the page shows the new one and says that it is waiting, but not for ever
+        s = seen()["sites"][0]; self.assertEqual((s["dns_ips"], s["dns_wait"], s["plan"]["status"]), ([B1], True, "ok"))
+        with mock.patch.object(P, "DNS_WAIT", -1): s = seen()["sites"][0]; self.assertEqual((s["dns_ips"], s["dns_wait"]), ([A1], False))
+        self.panel.dns.expect(d, [B1]); self.panel.dns.result = {d: [B1]}; self.assertEqual((seen()["sites"][0]["dns_wait"], self.panel.dns.changed), (False, {}))
+        f.seen(d, [A1], [{"proxied": True}]); self.assertEqual(self.panel.dns.changed, {})
         way("pick", A1, C1, dns=True); self.assertEqual(ips(), [A1, C1]); way("pick", C1, dns=True); self.assertEqual((ips(), len(dns)), ([C1], 1))
         # records of somebody else, none at all, a stopped domain, broken nodes: hands off
         put("203.0.113.5"); self.assertIn("别的服务器", way("pick", A1, dns=True)[1]["error"]); self.assertEqual(ips(), ["203.0.113.5"])

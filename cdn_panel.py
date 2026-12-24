@@ -3,6 +3,7 @@
 import base64
 import calendar
 import getpass
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -224,16 +225,29 @@ class Limiter:
 
 
 # ---------- DNS watcher ----------
+DNS_WAIT = 900  # longer than the usual lifetime of a record
 class Dns(threading.Thread):
     def __init__(self, store):
         super().__init__(daemon=True)
-        self.store, self.result, self.extra, self.wake = store, {}, {}, threading.Event()
+        self.store, self.result, self.extra, self.wake, self.changed = store, {}, {}, threading.Event(), {}
 
     def lookup(self, domain):
         try:
             return sorted({a[4][0] for a in socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)})
         except OSError:
             return []
+
+    def expect(self, domain, ips):
+        """The panel just changed these records; until resolvers have forgotten the old ones, show the new ones."""
+        self.changed[domain] = (now(), sorted(ips))
+
+    def view(self, domain):
+        """-> (addresses, still waiting for the change to be seen everywhere)"""
+        found, (at, want) = self.result.get(domain), self.changed.get(domain) or (0, None)
+        if want is None or found is None or found == want or now() - at > DNS_WAIT:
+            self.changed.pop(domain, None)
+            return found, False
+        return want, True
 
     def run(self):
         while True:
@@ -597,12 +611,12 @@ class Panel:
     def way_view(self, domain):
         """The choices for one domain and where each of them leads now."""
         self.site(domain)
-        nodes, rule, found = self.nodes_view(), self.rules()[0]["plan"], self.dns.result.get(domain) or []
+        nodes, rule, found = self.nodes_view(), self.rules()[0]["plan"], self.dns.view(domain)[0] or []
         plans = {m: rules.plan(domain, found, nodes, rule, {"mode": m, "nodes": []}) for m in ("auto", "near")}
         costs = {m: {r["id"]: r["cost"] for r in p["rows"]} for m, p in plans.items()}
         role = {r["id"]: r for r in plans["auto"]["rows"]}
         return {**self.way(domain), "dns": bool(self.s.get("cf_token")), "want": {m: p["want"] for m, p in plans.items()},
-                "nodes_all": [{"id": n["id"], "name": n["name"], "ip": n["ip"], "auto": costs["auto"].get(n["id"]), "near": costs["near"].get(n["id"]),
+                "nodes_all": [{"id": n["id"], "name": n["name"], "ip": n["ip"], "auto": costs["auto"].get(n["id"]), "near": costs["near"].get(n["id"]), "open": role[n["id"]]["open"],
                                "new": role[n["id"]]["role"] == "new",
                                "why": role[n["id"]]["why"] if role[n["id"]]["role"] == "off" else None} for n in nodes]}
 
@@ -1278,12 +1292,12 @@ class Panel:
         sites, own, ways = [], self.certs.own(), self.ways()
         for s in self.s.sites():
             d = s["domain"]
-            found = self.dns.result.get(d)
+            found, wait = self.dns.view(d)
             dns = "unknown" if found is None else "none" if not found else "ok" if set(found) <= ips else \
                 "partial" if set(found) & ips else "other"
             certs = [n["certs"][d]["expires"] for n in nodes if n["joined"] and d in n["certs"]]
             sites.append({**{k: s[k] for k in SITE_FIELDS}, "enabled": bool(s["enabled"]), "buffering": bool(s["buffering"]),
-                          "dns": dns, "dns_ips": found or [],
+                          "dns": dns, "dns_ips": found or [], "dns_wait": wait,
                           "way": ways.get(d) or rules.AUTO,
                           "plan": rules.plan(d, found, nodes, rule, ways.get(d) or rules.AUTO) if s["enabled"] and found is not None else None, "cert_expires": min(certs) if certs else None,
                           "cert_error": None if d in own else next((n["cert_errors"][d] for n in nodes if d in n["cert_errors"]), None), "cert_own": d in own,
@@ -1386,24 +1400,76 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' 
        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 
 
+PAGE = ("/canvas.js", "/theme.js", "/app.js", "/style.css", "/icon.svg")  # index.html asks for these by content, so browsers may keep them
+
+
+class Files:
+    """The files of the page, read and compressed once until they change on disk."""
+    def __init__(self):
+        self.kept = {}
+
+    def get(self, path):
+        """-> (bytes, compressed bytes or None, tag of the content)"""
+        name, ctype = STATIC[path]
+        full = os.path.join(HERE, name)
+        st = os.stat(full)
+        mark = (st.st_mtime_ns, st.st_size) if path != "/" else tuple(self.get(p)[2] for p in PAGE) + (st.st_mtime_ns, st.st_size)
+        old = self.kept.get(path)
+        if old and old[0] == mark:
+            return old[1]
+        with open(full, "rb") as f:
+            data = f.read()
+        if path == "/":
+            for p in PAGE:
+                data = data.replace(f'"{p}"'.encode(), f'"{p}?v={self.get(p)[2]}"'.encode())
+        new = data, gzip.compress(data, 9, mtime=0) if ctype != "image/webp" else None, hashlib.sha256(data).hexdigest()[:16]
+        self.kept[path] = (mark, new)
+        return new
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version, server_version, sys_version, timeout = "HTTP/1.1", "cdn-panel", "", 30
-    panel = None
+    panel, files = None, Files()
 
     def log_message(self, *args):
         pass
 
-    def send(self, status, body, ctype="application/json", headers=(), policy=None):
-        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+    def zips(self):
+        """Does the other side take compressed answers? Nodes and curl do not ask for them."""
+        return any(part.split(";")[0].strip() == "gzip" and not re.search(r";\s*q=0(\.0*)?\s*$", part) for part in self.headers.get("Accept-Encoding", "").lower().split(","))
+
+    def send(self, status, body, ctype="application/json", headers=(), policy=None, keep="no-store"):
+        data, headers = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode(), list(headers)
+        if not isinstance(body, bytes) and len(data) > 1400 and self.zips():
+            data = gzip.compress(data, 5)
+            headers += [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
         self.send_response(status)
-        base = [("Content-Type", ctype + "; charset=utf-8"), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+        base = [("Content-Type", ctype + "; charset=utf-8"), *([("Content-Length", str(len(data)))] if status != 304 else []), ("Cache-Control", keep),
                 ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY"),
                 ("Content-Security-Policy", policy or CSP)]
-        for k, v in base + list(headers):
+        for k, v in base + headers:
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
+
+    def file(self, path, version):
+        """A file of the page. Under the address with its version it never changes; otherwise the browser asks whether its copy is still right."""
+        data, small, tag = self.files.get(path)
+        ctype, headers = STATIC[path][1], []
+        if not (path in PAGE or path == "/" or ctype == "image/webp"):  # programs for the nodes are always fetched whole
+            return self.send(200, data, ctype)
+        keep = "public, max-age=31536000, immutable" if version == tag else "no-cache"
+        if small:
+            headers.append(("Vary", "Accept-Encoding"))
+        zipped = small and self.zips()
+        etag = f'"{tag}{"-z" if zipped else ""}"'
+        headers.append(("ETag", etag))
+        if etag in [x.strip().removeprefix("W/") for x in self.headers.get("If-None-Match", "").split(",")]:
+            return self.send(304, b"", ctype, headers, keep=keep)
+        if zipped:
+            data, headers = small, headers + [("Content-Encoding", "gzip")]
+        self.send(200, data, ctype, headers, keep=keep)
 
     def ip(self):
         # only the reverse proxy can reach this port, and it always sets X-Real-IP itself
@@ -1462,9 +1528,7 @@ class Handler(BaseHTTPRequestHandler):
         p, method = self.panel, self.command
         if method in ("GET", "HEAD"):
             if path in STATIC:
-                name, ctype = STATIC[path]
-                with open(os.path.join(HERE, name), "rb") as f:
-                    return self.send(200, f.read(), ctype)
+                return self.file(path, query.get("v", [""])[0])
             if path == "/install.sh":
                 with open(os.path.join(HERE, "install-node.sh"), encoding="utf-8") as f:
                     return self.send(200, f.read().replace("@PANEL_URL@", PUBLIC_URL).encode(), "text/plain")
