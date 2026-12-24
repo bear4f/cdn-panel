@@ -1184,6 +1184,45 @@ class Test(unittest.TestCase):
         self.panel.delete_node(ids[C1], "t"); self.assertEqual(self.panel.way(d)["nodes"], [ids[B1]]); self.panel.delete_node(ids[B1], "t"); self.assertEqual(self.panel.way(d), P.rules.AUTO)
         way("near"); self.assertEqual(self.panel.way(d)["mode"], "near"); self.panel.delete_site(d, "t"); self.assertEqual(self.panel.ways(), {})
 
+    def test_follow_advice(self):
+        F, f, ck, d = P.cdn_cf, self.panel.cf, self.login(), "a.example.com"
+        A1, B1 = "192.0.2.1", "192.0.2.2"
+        self.panel.save_site({**SITE, "domain": d}, "t")
+        for name, ip in (("sg", A1), ("us", B1)): self.panel.add_node({"name": name, "ip": ip}, "t")
+        clock, dns, calls, open_, off, score = [1e6], [A1], [], {A1, B1}, set(), {A1: 300, B1: 60}
+        def api(token, method, path, body=None):
+            calls.append(method)
+            if path.startswith("zones?"): return {"result": [{"name": "example.com", "id": "f" * 32}]}
+            if method == "PATCH": dns[0] = body["content"]; self.panel.dns.result = {d: list(dns)}
+            return {"result": [{"id": "a" * 32, "type": "A", "name": d, "content": dns[0], "ttl": 1, "proxied": False}] if method == "GET" else [], "success": True}
+        view = self.panel.nodes_view
+        def nodes():
+            out = view()
+            for n in out: n.update(joined=True, online=n["ip"] not in off, certs={d: {"expires": 2e9}}, stats={"nginx": True}, health={d: {"code": 200}}, quality={"score": score[n["ip"]], "hours": 72, "seen": 72, "origin": {}, "isp": {}})
+            return out
+        self.panel.nodes_view = nodes; f.call, f.reach = api, lambda ip, domain: ip in open_
+        real, F.time = F.time, type("T", (), {"time": staticmethod(lambda: clock[0])}); self.addCleanup(setattr, F, "time", real)
+        f.started = clock[0]; self.panel.dns.result = {d: [A1]}
+        def run(hours):
+            for _ in range(int(hours * 12)): clock[0] += 300; f.round()
+        due = lambda: self.req("GET", "/api/overview", cookie=ck)[1]["due"]
+        put = lambda **v: self.assertEqual(self.req("PUT", "/api/cf", v, ck)[0], 200, v)
+        # off unless asked for
+        put(token="t" * 40, on=True, sites=[d]); self.assertFalse(f.conf()["follow"]); calls.clear(); run(30); self.assertEqual((dns, calls, due()), ([A1], [], {}))
+        # steady advice for six hours; a change of mind in between starts again
+        put(follow=True); run(5); self.assertEqual((dns, calls), ([A1], [])); self.assertAlmostEqual(due()[d], clock[0] + 3600, delta=301)
+        score[A1] = 60; score[B1] = 300; run(.2); self.assertEqual(due(), {}); score.update({A1: 300, B1: 60}); run(5.5); self.assertEqual(dns, [A1]); run(1); self.assertEqual(dns, [B1])
+        e = [x for x in self.store.all("SELECT actor,text FROM events") if x["actor"] == "自动调整"]; self.assertEqual([x["text"] for x in e], [d + "：解析从 sg 改为 us"]); self.assertEqual((due(), f.view()["moved"]), ({}, {}))
+        # not twice within a day, and a trouble in between does not forget that
+        score.update({A1: 60, B1: 300}); run(8); self.assertEqual(dns, [B1]); run(17); self.assertEqual(dns, [A1])
+        off.add(A1); open_.discard(A1); run(.5); self.assertEqual(dns, [B1]); off.clear(); open_.add(A1); run(1); self.assertEqual(dns, [A1]); self.assertIn("tuned", f.state()[d])
+        # the faster node does not open the site: nothing moves, it says so and asks again an hour later at the earliest
+        score.update({A1: 300, B1: 60}); open_.discard(B1); run(26); self.assertEqual(dns, [A1]); self.assertIn("打不开", f.notes[d]); calls.clear(); run(3); self.assertLessEqual(len(calls), 8); self.assertIn("打不开", f.notes[d]); open_.add(B1); run(1.2); self.assertEqual((dns, f.notes), ([B1], {}))
+        # chosen by hand, records elsewhere, or switched off: hands off
+        score.update({A1: 60, B1: 300}); ids = {n["ip"]: n["id"] for n in nodes()}; self.panel.way_save(d, {"mode": "pick", "nodes": [ids[B1]]}, "t"); run(40); self.assertEqual(dns, [B1])
+        self.panel.way_save(d, {"mode": "auto"}, "t"); self.panel.dns.result = {d: ["203.0.113.5"]}; run(40); self.assertEqual(dns, [B1])
+        self.panel.dns.result = {d: [B1]}; put(follow=False); run(40); self.assertEqual(dns, [B1]); put(follow=True); run(7); self.assertEqual(dns, [A1])
+
     def test_failover_new_sites(self):
         F, f, ck, asked = P.cdn_cf, self.panel.cf, self.login(), []
         new = lambda name, **more: self.req("POST", "/api/sites", {**SITE, "domain": name, **more}, ck)

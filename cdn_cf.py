@@ -2,6 +2,8 @@
 
 Careful on purpose: a record is only touched when every A record of the domain points at one of our nodes, the panel has
 seen the trouble for a few minutes, the panel itself cannot open the site through the old node and can through the new one.
+When the user switches it on, it also follows the advice of cdn_rules: only after the same advice has stood for hours, and
+at most once a day for each domain.
 """
 import http.client
 import json
@@ -19,9 +21,10 @@ import cdn_common as c
 import cdn_rules as rules
 
 API = "https://api.cloudflare.com/client/v4/"
-CONF = {"on": False, "wait": 3, "back": True, "spent": True, "sites": []}
+CONF = {"on": False, "wait": 3, "back": True, "spent": True, "follow": False, "sites": []}
 SETTLE, STEADY, RETURN = 180, 120, 900  # seconds: after the panel starts; before a node may take over; before moving back
 DAILY = 6  # moves per domain in 24 hours, so that a node that keeps failing does not keep the records moving
+HOLD, REST, AGAIN = 6 * 3600, 86400, 3600  # following advice: how long it must stand; between two changes; after a failed try
 STOPPED = "流量到上限，已暂停服务"
 
 
@@ -72,6 +75,7 @@ class Failover(threading.Thread):
         self.lock, self.wake, self.started = threading.Lock(), threading.Event(), time.time()
         self.edit = threading.Lock()  # only around the stored settings; `lock` is also held while Cloudflare and the nodes are asked
         self.zones, self.since, self.notes, self.error = (0, []), {}, {}, ""
+        self.advice = {}  # domain -> [advised addresses, time from which they count, why the last try failed]
 
     # ---------- settings ----------
     def conf(self):
@@ -104,7 +108,7 @@ class Failover(threading.Thread):
 
     def _save(self, raw, token):
         conf = self.conf()
-        for k in ("on", "back", "spent"):
+        for k in ("on", "back", "spent", "follow"):
             if k in raw:
                 conf[k] = c.clean_bool(raw[k])
         if "wait" in raw:
@@ -154,6 +158,13 @@ class Failover(threading.Thread):
                 self.s.set("cf", json.dumps({**self.conf(), "on": False}))
             self.zones, self.notes, self.error = (0, []), {}, ""
             self.s.event(actor, "删除 Cloudflare 令牌，停用故障切换")
+
+    def due(self):
+        """When the records of a domain will follow the advice, for those that do so by themselves."""
+        conf, state = self.conf(), self.state()
+        if not (conf["follow"] and self.active()):
+            return {}
+        return {d: int(max(x[1] + HOLD, (state.get(d) or {}).get("tuned", 0) + REST)) for d, x in list(self.advice.items()) if d in conf["sites"]}
 
     def moved(self):
         return {d: {"at": m["at"], "from": sorted(r["content"] for r in m["from"]), "to": m["to"], "why": m["why"]}
@@ -215,7 +226,7 @@ class Failover(threading.Thread):
     def round(self):
         conf, token = self.conf(), self.s.get("cf_token")
         if not (conf["on"] and token):
-            self.since = {}
+            self.since, self.advice = {}, {}
             return
         nodes, at, known = self.p.nodes_view(), time.time(), {}
         sites = {s["domain"] for s in self.s.all("SELECT domain FROM sites WHERE enabled=1")} & set(conf["sites"])
@@ -245,6 +256,9 @@ class Failover(threading.Thread):
         moved = entry.get("moved")
         home = {r["content"] for r in moved["from"]} if moved else set()
         rested = moved and all(ip not in mine or not (x := self.since[domain, ip])[0] and at - x[1] >= RETURN for ip in home)
+        if not bad and not moved:
+            return self.follow(token, domain, nodes, conf, at, entry)
+        self.advice.pop(domain, None)
         if not bad and not (rested and conf["back"]):
             return
         path, now = self.records(token, domain)
@@ -283,11 +297,34 @@ class Failover(threading.Thread):
         keep = ("content", "ttl", "proxied", "comment")
         first = moved["from"] if moved and ips == set(moved["to"]) else [{k: r[k] for k in keep if r.get(k) is not None} for r in now]
         to = sorted(stay | set(swap))
-        self.keep(domain, {"times": times + [int(at)], "moved": {"at": int(at), "from": first, "to": to, "why": why}})
+        self.keep(domain, {**entry, "times": times + [int(at)], "moved": {"at": int(at), "from": first, "to": to, "why": why}})
         self.apply(token, path, down, [{"content": ip} for ip in swap])
         name = lambda ip: mine[ip]["name"] if ip in mine else ip
         self.s.event("自动切换", f"{domain}：{why}，解析改为 {'、'.join(name(ip) for ip in to)}")
         self.p.dns.wake.set()
+
+    def follow(self, token, domain, nodes, conf, at, entry):
+        """No node is in trouble: point the domain at the faster nodes once the advice has proved steady."""
+        found, way, plan = self.p.dns.result.get(domain) or [], self.p.way(domain), None
+        if conf["follow"] and way["mode"] != "pick" and found and set(found) <= {n["ip"] for n in nodes}:
+            plan = rules.plan(domain, found, nodes, self.p.rules()[0]["plan"], way)
+        # a node that is out of use is the business of the failover above, with its own settings
+        if not plan or plan["status"] != "change" or any(r["role"] == "off" and r["ip"] in found for r in plan["rows"]):
+            self.advice.pop(domain, None)
+            return
+        want = sorted(plan["want"])
+        if self.advice.get(domain, [None])[0] != want:
+            self.advice[domain] = [want, at, ""]
+        since, note = self.advice[domain][1:]
+        if at - since < HOLD or at - entry.get("tuned", 0) < REST:
+            return note
+        try:
+            if self._point(token, domain, "自动调整"):
+                self.keep(domain, {**(self.state().get(domain) or {}), "tuned": int(at)})
+            self.advice.pop(domain, None)
+        except CfError as exc:
+            self.advice[domain] = [want, at - HOLD + AGAIN, f"自动调整没有成功：{exc}"]
+            return self.advice[domain][2]
 
     def apply(self, token, path, old, new):
         """Turn the records `old` into `new`; changing one in place leaves no moment without an answer."""
@@ -325,34 +362,37 @@ class Failover(threading.Thread):
         if not token:
             raise ValueError("还没有填写 Cloudflare 令牌，请到“防护规则 → 故障切换”里填写")
         with self.lock:
-            path, now = self.records(token, domain)
-            nodes = self.p.nodes_view()
-            names, ips = {n["ip"]: n["name"] for n in nodes}, {r["content"] for r in now}
-            if not now:
-                raise CfError("Cloudflare 里没有这个域名的 A 记录，请先手动添加")
-            if not ips <= set(names):
-                raise CfError(f"解析现在指向别的服务器（{'、'.join(sorted(ips - set(names)))}）。为避免误改，第一次请在 Cloudflare 手动改到节点")
-            way = self.p.way(domain)
-            plan = rules.plan(domain, sorted(ips), nodes, self.p.rules()[0]["plan"], way)
-            want = plan["want"]
-            if not want:
-                raise CfError("现在没有可用的节点")
-            if plan["lost"]:
-                raise CfError("你指定的节点现在都不能用，解析没有修改")
-            bad = [names[ip] for ip in want if ip not in ips and not self.reach(ip, domain)]
-            if bad:
-                raise CfError(f"{'、'.join(bad)} 现在打不开这个网站，解析没有修改")
-            entry = self.state().get(domain) or {}
-            settle = lambda: entry.get("moved") and self.keep(domain, {**entry, "moved": None})
-            if set(want) == ips:
-                if way["mode"] == "pick":  # chosen by hand, so an earlier automatic move is not undone later
-                    settle()
-                return False
-            like = {k: now[0][k] for k in ("ttl", "proxied") if now[0].get(k) is not None}
-            self.apply(token, path, [r for r in now if r["content"] not in want],
-                       [{"type": "A", "name": domain, **like, "content": ip} for ip in want if ip not in ips])
-            settle()
-            self.s.event(actor, f"{domain}：解析改为 {'、'.join(names[ip] for ip in want)}")
+            return self._point(token, domain, actor)
+
+    def _point(self, token, domain, actor):
+        path, now = self.records(token, domain)
+        nodes = self.p.nodes_view()
+        names, ips = {n["ip"]: n["name"] for n in nodes}, {r["content"] for r in now}
+        if not now:
+            raise CfError("Cloudflare 里没有这个域名的 A 记录，请先手动添加")
+        if not ips <= set(names):
+            raise CfError(f"解析现在指向别的服务器（{'、'.join(sorted(ips - set(names)))}）。为避免误改，第一次请在 Cloudflare 手动改到节点")
+        way = self.p.way(domain)
+        plan = rules.plan(domain, sorted(ips), nodes, self.p.rules()[0]["plan"], way)
+        want = plan["want"]
+        if not want:
+            raise CfError("现在没有可用的节点")
+        if plan["lost"]:
+            raise CfError("你指定的节点现在都不能用，解析没有修改")
+        bad = [names[ip] for ip in want if ip not in ips and not self.reach(ip, domain)]
+        if bad:
+            raise CfError(f"{'、'.join(bad)} 现在打不开这个网站，解析没有修改")
+        entry = self.state().get(domain) or {}
+        settle = lambda: entry.get("moved") and self.keep(domain, {**entry, "moved": None})
+        if set(want) == ips:
+            if way["mode"] == "pick":  # chosen by hand, so an earlier automatic move is not undone later
+                settle()
+            return False
+        like = {k: now[0][k] for k in ("ttl", "proxied") if now[0].get(k) is not None}
+        self.apply(token, path, [r for r in now if r["content"] not in want],
+                   [{"type": "A", "name": domain, **like, "content": ip} for ip in want if ip not in ips])
+        settle()
+        self.s.event(actor, f"{domain}：解析从 {'、'.join(sorted(names[ip] for ip in ips))} 改为 {'、'.join(names[ip] for ip in want)}")
         self.p.dns.wake.set()
         return True
 

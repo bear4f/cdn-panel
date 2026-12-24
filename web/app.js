@@ -293,7 +293,7 @@ function versionBox(n, d) {
 const ISP = { telecom: '电信', unicom: '联通', mobile: '移动' };
 const ROLE = { active: ['good', 'ok', '主力'], backup: ['', 'server', '备用'], new: ['warn', 'wait', '观察期'], off: ['bad', 'x', '暂不使用'] };
 const changes = d => d.sites.filter(x => x.plan?.status === 'change' && x.dns !== 'none' && x.dns !== 'other').map(x =>
-  h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, h('button', { class: 'link', type: 'button', onclick: () => moveBox(x, d) }, '看原因并处理')));
+  h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, d.due[x.domain] && `${dueText(x, d)}。`, h('button', { class: 'link', type: 'button', onclick: () => moveBox(x, d) }, '看原因并处理')));
 const WAY = { auto: ['综合最快', '到大陆的速度和回源速度一起算，有更快的节点时会建议换'], near: ['离大陆最近', '只看大陆三网到节点的速度，不管回源多远。适合图片、下载这类大多能从缓存直接返回的网站'], pick: ['自己指定', '固定用你勾选的节点。它们都出问题时，才临时用别的'] };
 const nodeName = (d, ip) => d.nodes.find(n => n.ip === ip)?.name || ip;
 function alerts(d) {
@@ -401,6 +401,7 @@ function moveWhy(x) {
       h('tr', { class: 'total' }, h('td', {}, '合计，越低越快'), list.map(r => h('td', { class: 'n' }, r.role === 'off' ? r.why : r.cost == null ? '还没有结果' : `${r.cost} 分`))))))];
 }
 const canPoint = (x, d) => d.can_dns && !x.plan.lost && ['ok', 'partial'].includes(x.dns);
+const dueText = (x, d) => d.due[x.domain] ? (d.due[x.domain] <= d.now + 60 ? '很快会自动改' : `没有变化的话，${cn(d.due[x.domain], { ...md, ...hm })} 自动改`) : '';
 function moveBox(x, d) {
   const now = d.nodes.filter(n => x.dns_ips.includes(n.ip)), err = h('p', { class: 'err', role: 'alert' });
   const act = (text, cls, fn) => h('button', { class: 'btn ' + cls, type: 'button', onclick: async e => {
@@ -413,7 +414,7 @@ function moveBox(x, d) {
   const stay = x.way.mode !== 'pick' && x.dns === 'ok' && now.length > 0 && !x.plan.rows.some(r => r.role === 'off' && x.dns_ips.includes(r.ip)) && act('不换，保持现在的', 'lead', async () => { await api(`sites/${x.domain}/way`, 'PUT', { mode: 'pick', nodes: now.map(n => n.id) }); toast('已固定用现在的节点，不再提醒'); });
   const dl = dialog(x.way.mode === 'pick' && !x.plan.lost ? '解析还没有改' : '为什么建议换节点', h('p', { class: 'small muted' }, x.domain), h('div', { class: 'why' }, moveWhy(x),
     h('p', { class: 'small muted' }, go ? `点“改到建议的节点”，面板会把 Cloudflare 的 A 记录改为 ${x.plan.want.join('、')}。改之前先确认新节点能打开网站，打不开就不改。` : `请到 DNS 服务商把 A 记录改为 ${x.plan.want.join('、')}。` + (d.can_dns ? '' : '在“防护规则 → 故障切换”填好 Cloudflare 令牌后，可以在这里一键修改。'),
-      stay && '不处理也不影响使用，网站照常能打开。')), err, h('div', { class: 'actions' }, stay, go || h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '知道了')));
+      d.due[x.domain] ? `你开启了自动换到更快的节点，${dueText(x, d)}。` : stay && '不处理也不影响使用，网站照常能打开。')), err, h('div', { class: 'actions' }, stay, go || h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '知道了')));
 }
 async function wayBox(x, d) {
   const w = await api(`sites/${x.domain}/way`), name = ips => ips.map(ip => nodeName(d, ip)).join('、') || '没有可用的节点';
@@ -1009,7 +1010,8 @@ async function guardSwitch(_, d) {
       h('div', {}, h('div', { class: 'row' }, h('b', {}, '哪些域名'), g.token_set && h('button', { class: 'link', type: 'button', onclick: look }, '重新读取')), list && h('div', { class: 'row lead' }, pickAll(list)), list || h('p', { class: 'small muted' }, '还没有域名')),
       field('节点出问题多久后切换（分钟）', h('input', { name: 'wait', type: 'number', min: 2, max: 60, required: true, value: g.conf.wait }), '太短会因为网络抖动误切换，建议 3 分钟以上'),
       toggle('back', g.conf.back, '恢复后自动切回', '原来的节点连续正常 15 分钟后，换回原来的解析'),
-      toggle('spent', g.conf.spent, '流量用完也切换', '节点流量到上限或暂停服务时，换到其他节点'))], '保存', async v => {
+      toggle('spent', g.conf.spent, '流量用完也切换', '节点流量到上限或暂停服务时，换到其他节点'),
+      toggle('follow', g.conf.follow, '自动换到更快的节点', '同一个换节点的建议持续 6 小时才改，每个域名一天最多改一次。自己指定了节点的域名不动'))], '保存', async v => {
     await api('cf', 'PUT', { ...v, sites: picked(f, 'site') }); f.classList.remove('dirty'); toast('已保存'); render(true); });
   f.classList.add('stackf'); f.addEventListener('input', () => f.classList.add('dirty'));
   if (g.token_set) look();
@@ -1018,7 +1020,7 @@ async function guardSwitch(_, d) {
     card('现在的状态', '', !g.conf.on ? tag('', 'x', '没有开启') : moved.length ? moved.map(([k, m]) => h('div', { class: 'moved' }, h('div', { class: 'row' }, h('b', { class: 'wrap' }, k), h('button', { class: 'link', type: 'button', onclick: () => confirmBox('现在切回？', `${k} 的解析换回 ${names(m.from)}。如果那台机器还打不开网站，不会切换。`, '切回', () => api('cf/back', 'POST', { domain: k }), false) }, '切回')),
       h('p', { class: 'small muted' }, `${names(m.from)} → ${names(m.to)}，${ago(m.at, d.now)}。原因：${m.why}`))) : g.conf.sites.length ? tag('good', 'ok', `正在看护 ${g.conf.sites.length} 个域名`) : tag('warn', 'warn', '还没有勾选域名')),
     card('怎么创建令牌', '', h('ol', { class: 'rules' }, [h('span', {}, '打开 ', h('a', { href: 'https://dash.cloudflare.com/profile/api-tokens', target: '_blank', rel: 'noopener noreferrer' }, 'Cloudflare 的 API 令牌页面'), '，点“创建令牌”。'), '选“编辑区域 DNS”模板。', '权限里再加一条：区域 · 区域 · 读取。', '“区域资源”只选要管理的域名。', '创建后复制令牌，粘贴到左边保存。'].map(t => h('li', {}, t)))),
-    card('它会怎么做', '', h('ul', { class: 'tips' }, ['每 20 秒检查一次节点。面板自己也打不开网站时才切换，避免误判。', '只在你的节点之间切换。解析指向别处的域名不会动。', '灰云域名要等 DNS 缓存过期，访客才会换过去。TTL 设为自动或 1 分钟会快一些。', '同一个域名一天最多切换 6 次。', '面板服务器要一直开着，它停了就不会切换。'].map(t => h('li', {}, t))))))];
+    card('它会怎么做', '', h('ul', { class: 'tips' }, ['每 20 秒检查一次节点。面板自己也打不开网站时才切换，避免误判。', '只在你的节点之间切换。解析指向别处的域名不会动。', '灰云域名要等 DNS 缓存过期，访客才会换过去。TTL 设为自动或 1 分钟会快一些。', '节点出问题时，同一个域名一天最多切换 6 次。', '面板服务器要一直开着，它停了就不会切换。'].map(t => h('li', {}, t))))))];
 }
 async function pageGuard(d, arg = '') {
   if (!(arg in GTABS)) arg = '';

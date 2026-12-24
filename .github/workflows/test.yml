@@ -3,32 +3,26 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  ubuntu:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+  check:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -S warning -e SC1111 install.sh install-node.sh deploy/install-panel.sh
       - run: node --check web/app.js && node --check web/canvas.js && node --check web/theme.js
       - run: /usr/bin/python3 -B -m unittest tests.test_all
-      # the image comes with Apache, and installing packages may start it again
-      - run: sudo systemctl mask --now apache2 || true; sudo systemctl stop nginx || true
-      - run: sudo THROWAWAY=1 bash tests/install_test.sh
-  debian:
+  # in containers, because the machine itself may have programs of its own on ports 80 and 443
+  install:
     strategy:
       fail-fast: false
       matrix:
-        release: [12, 13]
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12", "debian:13"]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: |
-          printf 'FROM debian:%s\nRUN apt-get update -q && apt-get install -y -q systemd systemd-sysv dbus python3 openssl curl\nCMD ["/sbin/init"]\n' ${{ matrix.release }} | docker build -q -t box -
+          printf 'FROM %s\nRUN apt-get update -q && apt-get install -y -q systemd systemd-sysv dbus python3 openssl curl\nCMD ["/sbin/init"]\n' ${{ matrix.image }} | docker build -q -t box -
           docker run -d --name box --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw -v "$PWD:/repo:ro" box
           sleep 5
           docker exec box bash -c 'cp -a /repo /root/repo && chown -R root:root /root/repo && cd /root/repo && python3 -B -m unittest tests.test_all'

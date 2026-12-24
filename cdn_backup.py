@@ -191,7 +191,7 @@ class Backup(threading.Thread):
              "allow": [c.clean_net(v) for v in g.get("allow", [])]}
         got["guard"] = json.dumps(g)
         cf = {**cdn_cf.CONF, **json.loads(got.get("cf") or "{}")}
-        got["cf"] = json.dumps({"on": False, "wait": c.clean_int(cf["wait"], 2, 60, "等待时间"), "back": c.clean_bool(cf["back"]), "spent": c.clean_bool(cf["spent"]),
+        got["cf"] = json.dumps({"on": False, "wait": c.clean_int(cf["wait"], 2, 60, "等待时间"), "back": c.clean_bool(cf["back"]), "spent": c.clean_bool(cf["spent"]), "follow": c.clean_bool(cf["follow"]),
                                 "sites": sorted(set(map(str, cf["sites"])) & set(names))})
         if got.get("cf_token") and not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", got["cf_token"]) or got.get("guard_secret") and not re.fullmatch(r"[0-9a-f]{32}", got["guard_secret"]):
             raise ValueError("备份里的设置不对")
