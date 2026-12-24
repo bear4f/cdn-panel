@@ -19,7 +19,7 @@ for x, h, port, prof in (("shop.example.com", "198.51.100.5", 8080, "wordpress")
 now = P.now(); v = s.get("version"); random.seed(4)
 g = 1 << 30
 for i, seen in ((1, now + 86400), (2, now - 1000)):
-    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=?,health=?,certs=? WHERE id=?", P.sha(str(i)), seen, v, json.dumps(dict(load=.32, cpus=2, mem_total=g, mem_used=.8 * g, disk_total=40 * g, disk_used=9 * g, nginx=True)),
+    s.run("UPDATE nodes SET token_hash=?,last_seen=?,applied=?,stats=?,health=?,certs=? WHERE id=?", P.sha(str(i)), seen, v, json.dumps(dict(load=.32, cpus=2, mem_total=g, mem_used=.8 * g, disk_total=40 * g, disk_used=9 * g, nginx=True, own=dict(agent=31 << 20, nginx=44 << 20, old=i - 1))),
           json.dumps({"shop.example.com": dict(code=200, ms=412), "app.example.com": dict(code=200, ms=530), "chat.example.com": dict(code=0, error="连接超时")}), json.dumps({x: dict(fp="x", expires=now + 80 * 86400) for x in ("shop.example.com", "app.example.com")}), i)
 for hour in range(720):
     t = now // 3600 * 3600 - hour * 3600

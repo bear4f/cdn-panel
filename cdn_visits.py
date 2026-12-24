@@ -121,12 +121,12 @@ class Visits:
         got = self.tell()(ip, ua)
         return 0 if got is None else got or (2 if (domain, ip, ua) in self.known else 0)
 
-    def tick(self):
-        """Looks at the last two hours, or after a change of the rules at everything there is."""
+    def tick(self, full=True):
+        """Looks at the last two hours, or after a change of the rules at everything there is. full: also count the last day, which reads far more."""
         with self.lock:
-            return self._tick()
+            return self._tick(full)
 
-    def _tick(self):
+    def _tick(self, full):
         t, mark = int(time.time()), f"{RULE}|{self.s.get('who') or ''}"
         again = self.s.get("who_mark") != mark
         since = (t - self.KEEP if again else t - 7200) // 3600 * 3600
@@ -147,7 +147,8 @@ class Visits:
         self.known = known
         if again:
             self.s.set("who_mark", mark)
-        self.view = self.sums(t)
+        if full or again or not self.view:
+            self.view = self.sums(t)
         return len(change)
 
     def sums(self, t):
@@ -162,8 +163,8 @@ class Visits:
                     out[r["domain"]]["top"].append({"ua": r["ua"][:80], "n": r["n"], "ips": r["ips"]})
         return out
 
-    def run(self):  # called by the check that runs every few minutes
+    def run(self, full=True):  # called by the check that runs every few minutes
         try:
-            self.tick()
+            self.tick(full)
         except sqlite3.Error as exc:
             print("visits:", exc, flush=True)

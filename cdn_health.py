@@ -3,6 +3,7 @@
 What needs attention this very moment (a node that is offline, a certificate that failed) is shown by the page itself and not repeated here.
 """
 import ipaddress
+import itertools
 import json
 import re
 import sqlite3
@@ -30,7 +31,7 @@ def listed(names, most=3):
 
 
 class Health(threading.Thread):
-    EVERY = 300
+    EVERY, FULL = 300, 3  # programs are told from people every 5 minutes; whatever reads the whole last day runs every third time
 
     def __init__(self, panel):
         super().__init__(daemon=True)
@@ -204,13 +205,14 @@ class Health(threading.Thread):
         return [{"level": "tip", "keys": [v["version"]], "title": f"面板可以更新到 {v['version']}", "why": f"现在用的是 {new['version']}。更新时网站照常访问。", "do": [{"t": "去更新", "to": "#/account"}]}]
 
     def run(self):
-        while True:
+        for n in itertools.count():
             try:
-                self.p.visits.run()
+                self.p.visits.run(n % self.FULL == 0)
                 if time.time() - self.asked > DAY / 2:  # twice a day is enough to notice a new version
                     self.asked = time.time()
                     self.p.updater.check()
-                self.look()
+                if n % self.FULL == 0:
+                    self.look()
             except Exception as exc:  # a check-up that fails must not end the ones after it
                 print("health:", repr(exc), flush=True)
             time.sleep(self.EVERY)

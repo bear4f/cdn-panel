@@ -272,6 +272,13 @@ function updateAll(d) {
   if (ready.length) return h('button', { class: 'btn', onclick: () => confirmBox('更新全部节点？', `${ready.length} 台节点会逐台更新到 ${d.version}，网站访问不受影响。某一台更新失败会自动恢复旧版，后面的不再继续。`, '全部更新', () => api('nodes/update', 'POST').then(() => toast('已开始更新')), false) }, icon('sync'), `全部更新（${ready.length}）`);
   return h('button', { class: 'btn', disabled: true, title: stuck.length ? '旧版节点要先手动更新一次，见下面的卡片' : '' }, icon(stuck.length ? 'warn' : 'ok'), stuck.length ? `${stuck.length} 台需手动更新` : '全部已最新');
 }
+// what the CDN takes of the machine's memory; the rest belongs to other programs there
+function ownUse(o) {
+  if (!o?.agent) return '';
+  const all = o.agent + (o.nginx || 0);
+  return [h('div', { class: 'row small' }, h('span', { class: 'muted' }, 'CDN 占用内存'), h('b', {}, bytes(all))),
+    h('p', { class: 'small muted' }, `节点程序 ${bytes(o.agent)}，Nginx ${bytes(o.nginx || 0)}（含交换区）。其余内存是这台机器上别的程序在用。` + (o.old ? `有 ${o.old} 个旧的 Nginx 进程在等已打开的连接结束。` : ''))];
+}
 function versionBox(n, d) {
   if (!n.online && !updating(n)) return null;
   const u = n.update || {}, v = n.stats.version;
@@ -315,7 +322,7 @@ function healthCard(d) {
     if (!r.at) return box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '自动体检'), h('span', { class: 'small muted' }, '面板刚启动，稍后会有结果')));
     const n = r.found.length, more = n > 4 && h('button', { class: 'link', type: 'button', 'aria-expanded': String(!!state.allHealth), onclick: () => { state.allHealth = !state.allHealth; paint(); } }, state.allHealth ? '收起' : `展开全部 ${n} 项`);
     box.replaceChildren(h('div', { class: 'row' }, h('h2', {}, '自动体检', n > 0 && h('span', { class: 'badge calm' }, String(n))), h('span', { class: 'actions' }, h('span', { class: 'small muted' }, cn(r.at, hm) + ' 检查'), h('button', { class: 'link', type: 'button', onclick: run('check', {}, '已重新检查') }, '重新检查'))),
-      n ? h('ul', { class: 'found' }, r.found.map(line)) : h('p', { class: 'small muted gap' }, '没有发现问题。每 5 分钟自动检查一次。'),
+      n ? h('ul', { class: 'found' }, r.found.map(line)) : h('p', { class: 'small muted gap' }, '没有发现问题。每 15 分钟自动检查一次。'),
       h('div', { class: 'row foot0' }, h('span', { class: 'small muted' }, r.good.length ? `正常：${r.good.join('、')}` : ''), h('span', { class: 'actions' }, r.hidden > 0 && h('button', { class: 'link', type: 'button', onclick: run('restore', {}, '已恢复全部提醒') }, `已忽略 ${r.hidden} 项，恢复`), more)));
   };
   paint();
@@ -829,7 +836,7 @@ function pageNodes(d) {
       const x = n.stats, uses = d.sites.filter(i => i.enabled && i.dns_ips.includes(n.ip)).length, [quotaTop, quotaMore] = quotaBox(n), [speed, score] = [lines(n)].flat(), [program, ...update] = [versionBox(n, d)].flat();
       return h('section', { class: 'card lift' }, h('div', { class: 'row' }, h('h2', {}, n.name), nodeTag(n)), h('p', { class: 'mono muted' }, n.ip), h('div', { class: 'tags' }, uses > 0 && tag('good', 'bolt', `正在服务 ${uses} 个域名`), n.region && h('span', { class: 'tag' }, n.region), n.primary && h('span', { class: 'tag' }, '主节点 · 负责申请证书')),
         n.joined ? [quotaTop, speed, fold('node' + n.id, '更多信息', quotaMore, score, h('br'), meter('CPU 负载', x.load || 0, x.cpus, `${(x.load ?? 0).toFixed(2)} / ${x.cpus ?? '—'} 核`, n.id), meter('内存', x.mem_used || 0, x.mem_total, `${bytes(x.mem_used || 0)} / ${bytes(x.mem_total || 0)}`, n.id), meter('硬盘', x.disk_used || 0, x.disk_total, `${bytes(x.disk_used || 0)} / ${bytes(x.disk_total || 0)}`, n.id),
-          h('div', { class: 'row small' }, h('span', { class: 'muted' }, '最近连接'), h('b', {}, ago(n.last_seen, d.now))), h('div', { class: 'row small' }, h('span', { class: 'muted' }, 'Nginx'), h('b', {}, x.nginx ? '运行中' : '未运行')), program), ...update]
+          h('div', { class: 'row small' }, h('span', { class: 'muted' }, '最近连接'), h('b', {}, ago(n.last_seen, d.now))), h('div', { class: 'row small' }, h('span', { class: 'muted' }, 'Nginx'), h('b', {}, x.nginx ? '运行中' : '未运行')), ownUse(x.own), program), ...update]
           : h('p', { class: 'muted' }, '还没有接入。请在这台机器上运行接入命令。'),
         h('div', { class: 'cardfoot' }, h('span', { class: 'actions' }, h('button', { class: 'link', onclick: () => editNode(n, d) }, '修改'), h('button', { class: 'link', onclick: () => n.joined ? confirmBox('重新接入这台机器？', '用于重装系统或更新节点程序。运行新命令前，节点照常工作。', '生成命令', () => code(n), false) : code(n) }, '接入命令'), !n.primary && n.online && h('button', { class: 'link', onclick: () => confirmBox('设为主节点？', `以后由 ${n.name} 负责申请和续期证书。`, '设为主节点', () => api(`nodes/${n.id}/primary`, 'POST'), false) }, '设为主节点')),
           h('button', { class: 'link danger', onclick: () => confirmBox('删除这个节点？', `面板会停止管理 ${n.name}。请先从各域名的 DNS 里去掉 ${n.ip}。机器上已有的配置会保留，不再更新。`, '删除节点', () => api('nodes/' + n.id, 'DELETE')) }, '删除')));

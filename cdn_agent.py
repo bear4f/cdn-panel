@@ -181,8 +181,46 @@ def net_bytes():
     return None
 
 
+def nginx_pids():
+    """-> the main process and its workers, or [] """
+    try:
+        main = int(read(ROOT + "/run/nginx.pid") or 0)
+        with open(f"/proc/{main}/comm", encoding="utf-8") as f:
+            if not main or f.read().strip() != "nginx":
+                return []
+        with open(f"/proc/{main}/task/{main}/children", encoding="utf-8") as f:
+            return [main, *map(int, f.read().split())]
+    except (OSError, ValueError):
+        return []
+
+
+def memory(pid):
+    """Without counting shared pages twice."""
+    with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as f:
+        return sum(int(line.split()[1]) for line in f if line.startswith(("Pss:", "SwapPss:"))) * 1024
+
+
+def own_use(pids):
+    """What the CDN itself takes from this machine. -> {agent, nginx: bytes; old: workers that only finish what they had open before a reload}"""
+    out = {}
+    try:
+        out["agent"] = memory(os.getpid())
+        out["nginx"], out["old"] = 0, 0
+        for pid in pids:
+            try:
+                out["nginx"] += memory(pid)
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    out["old"] += b"shutting down" in f.read()
+            except OSError:
+                pass  # ended just now
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def system_stats(state):
-    out = {"nginx": run(["systemctl", "is-active", "nginx"])[1] == "active"}
+    pids = nginx_pids()
+    out = {"nginx": bool(pids) or run(["systemctl", "is-active", "nginx"])[1] == "active", "own": own_use(pids)}
     try:
         mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
         out["mem_total"] = mem["MemTotal"] * 1024
@@ -290,11 +328,15 @@ class Guard:
         for k, v in (("days", {}), ("bans", {}), ("new", {}), ("usual", {}), ("attack", {}), ("conf", {})):
             self.s.setdefault(k, v)
         self.minutes, self.shown, self.fault, self.judged = {}, None, "", 0
+        self.looked, self._tuned = 0, None
 
     @property
     def tuned(self):
         """The numbers set on the panel's page, checked again here."""
-        return c.tune(self.s["conf"].get("tune"), strict=False)
+        raw = self.s["conf"].get("tune")
+        if not self._tuned or self._tuned[0] != raw:
+            self._tuned = raw, c.tune(raw, strict=False)
+        return self._tuned[1]
 
     # -- what the log says
     def seen(self, ts, domain, ip, status, size, act, up):
@@ -428,8 +470,12 @@ class Guard:
         now, free = time.time(), sorted({n for v in self.s["conf"].get("free", []) for n in c.nets(v)} | set(c.CLOUDFLARE + c.LOCAL))
         bans = {ip: b["until"] for ip, b in self.s["bans"].items() if b["until"] > now}
         want, t = (sorted(bans.items()), free, self.tuned["fw"]), self.tuned["fw"]
-        if want == self.shown and run(["nft", "list", "chain", "inet", "cdn_guard", "web"], 10)[0] == 0:
-            return
+        if want == self.shown:  # once a minute: is it still there? Other firewall programs clear everything when they start
+            if time.monotonic() - self.looked < 60:
+                return
+            self.looked = time.monotonic()
+            if run(["nft", "list", "chain", "inet", "cdn_guard", "web"], 10)[0] == 0:
+                return
         if not shutil.which("nft"):
             self.fault = "这台机器没有安装 nftables，不能封禁 IP"
             return
@@ -456,22 +502,26 @@ table inet cdn_guard {{
             self.fault = "防火墙没有接受规则：" + p.stderr.strip()[:120] if p.returncode else ""
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.fault = f"防火墙没有接受规则：{exc}"[:150]
-        self.shown = None if self.fault else want
+        self.shown, self.looked = None if self.fault else want, time.monotonic()
 
 
 def tune_nginx():
-    """The stock limit of 768 connections is used up by a single small flood. Only the untouched stock line is changed."""
-    text = read(NGINX_CONF)
-    if not text or "worker_rlimit_nofile" in text or not re.search(r"^\s*worker_connections 768;$", text, re.M):
+    """The stock limit of 768 connections is used up by a single small flood. Only the untouched stock line is changed.
+    After a reload, workers with an open connection stay, each with a full copy of the settings in memory. A page left open could keep them for
+    days, so they get two hours: long enough for a film."""
+    old = text = read(NGINX_CONF) or ""
+    if "worker_rlimit_nofile" not in text and re.search(r"^\s*worker_connections 768;$", text, re.M):
+        new = re.sub(r"^(\s*)worker_connections 768;$", r"\1worker_connections 8192; # cdn-node: was 768", text, count=1, flags=re.M)
+        new = re.sub(r"^events\s*\{", "worker_rlimit_nofile 20000; # cdn-node\nevents {", new, count=1, flags=re.M)
+        text = new if "worker_rlimit_nofile" in new else text
+    if "worker_shutdown_timeout" not in text:
+        text = re.sub(r"^events\s*\{", "worker_shutdown_timeout 2h; # cdn-node\nevents {", text, count=1, flags=re.M)
+    if text == old:
         return
-    new = re.sub(r"^(\s*)worker_connections 768;$", r"\1worker_connections 8192; # cdn-node: was 768", text, count=1, flags=re.M)
-    new = re.sub(r"^events\s*\{", "worker_rlimit_nofile 20000; # cdn-node\nevents {", new, count=1, flags=re.M)
-    if "worker_rlimit_nofile" not in new:
-        return
-    write(NGINX_CONF, new)
+    write(NGINX_CONF, text)
     if run(["nginx", "-t"])[0] or run(["systemctl", "reload", "nginx"])[0]:
-        write(NGINX_CONF, text)
-        log("nginx kept its own connection limit")
+        write(NGINX_CONF, old)
+        log("nginx.conf was left as it was")
 
 
 def catch_all_possible():
@@ -632,14 +682,28 @@ class Jobs(threading.Thread):
 
 # ---------- certificates ----------
 INFO = {}  # what openssl said about the files read before
+FILES = {}  # path: (stamp, fingerprint) of the certificates read before
+
+
+def stamp(path):
+    """Changes whenever the file does; None: there is none"""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return s.st_ino, s.st_size, s.st_mtime_ns
 
 
 def read_cert(path):
     """-> {fp, start, expires, issuer} of a certificate file"""
-    text = read(path)
-    if not text:
+    now = stamp(path)
+    if not now or not now[1]:
         return None
-    fp = hashlib.sha256(text.encode()).hexdigest()
+    if FILES.get(path, (None,))[0] != now:
+        if len(FILES) > 1000:
+            FILES.clear()
+        FILES[path] = now, hashlib.sha256((read(path) or "").encode()).hexdigest()
+    fp = FILES[path][1]
     if fp not in INFO:
         code, out = run(["openssl", "x509", "-noout", "-startdate", "-enddate", "-issuer", "-nameopt", "RFC2253,-esc_msb,utf8", "-in", path])
         said = dict(line.split("=", 1) for line in out.splitlines() if "=" in line) if code == 0 else {}
@@ -658,7 +722,7 @@ def read_cert(path):
 
 
 def cert_info(domain):
-    return read_cert(f"{CERTS}/{domain}/fullchain.pem") if read(f"{CERTS}/{domain}/privkey.pem") else None
+    return read_cert(f"{CERTS}/{domain}/fullchain.pem") if (stamp(f"{CERTS}/{domain}/privkey.pem") or (0, 0))[1] else None
 
 
 def cert_due(info):
@@ -885,11 +949,20 @@ def fetch_lists(url, token, lists):
                 data = r.read(MAX_LIST + 1)
             if hashlib.sha256(data).hexdigest() != want:
                 raise ValueError("not the expected file")
-            with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
-                text = f.read(MAX_LIST + 1)
-            if len(text) > MAX_LIST:
-                raise ValueError("too large")
-            write(path, f"{c.MARKER}\n" + c.list_conf(name, text.decode("ascii")))
+            os.makedirs(LISTS, exist_ok=True)
+            try:
+                with gzip.open(io.BytesIO(data), "rt", encoding="ascii", newline="\n") as f, open(path + ".new", "w", encoding="ascii") as out:
+                    out.write(c.MARKER + "\n")
+                    size = 0
+                    for row in c.list_rows(name, iter(lambda: f.readline(100), "")):
+                        size += len(row)
+                        if size > MAX_LIST:
+                            raise ValueError("too large")
+                        out.write(row)
+                os.replace(path + ".new", path)
+            finally:
+                if os.path.exists(path + ".new"):
+                    os.unlink(path + ".new")
             log("new list:", name)
         except (OSError, ValueError, EOFError, zlib.error) as exc:
             log("list", name, "not updated:", exc)
@@ -1038,7 +1111,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # never carry the node token to another address
 
 
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+# reading the system's certificates takes longer than everything else in a report, so it is done once
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
 
 def check_url(url):
@@ -1138,7 +1212,7 @@ class Agent:
         self.health, self.issuer, self.jobs = Health(self.quality.add), Issuer(), Jobs()
         self.domains, self.own, self.applied, self.error, self.upload = [], set(), None, None, []
         self.reload_due, self.guard, self.catch_all = False, Guard(self.state), None
-        self.copies = Copies()
+        self.copies, self.done = Copies(), None  # done: what the configuration in use was made from
         here = os.path.dirname(os.path.abspath(__file__))
         self.build = hashlib.sha256("".join(read(f"{here}/{f}") for f in PROGRAM).encode()).hexdigest()[:12]
 
@@ -1151,7 +1225,7 @@ class Agent:
         stats = {**system_stats(s), "build": self.build, "version": c.VERSION, "guard": report["stats"], "copies": self.copies.report()}
         self.quality.take(s)
         # a flood of very long requests must never make the report too large for the panel to accept
-        while len(json.dumps(s.get("rows", []))) > MAX_ROW_BYTES:
+        while len(s.get("rows", [])) > 200 and len(json.dumps(s["rows"])) > MAX_ROW_BYTES:
             s["skipped"] = s.get("skipped", 0) + len(s["rows"]) // 2
             s["rows"] = s["rows"][::2]
         if not s.get("batch") and (s.get("pending") or s.get("net_pending") or s.get("q_pending")):
@@ -1200,11 +1274,15 @@ class Agent:
         return self.jobs.add(resp.get("jobs", [])) or again
 
     def apply(self, resp):
-        primary = not resp.get("acme_proxy")
+        primary, before = not resp.get("acme_proxy"), (self.applied, self.error)
+        if self.done and not self.reload_due and not resp.get("certs") and self.done == (self.basis(resp), self.live()):
+            self.applied = resp["version"]  # nothing here depends on what else has changed on the panel
+            self.certbot(resp, primary)
+            return before != (self.applied, self.error)
         sites = [c.clean_site(x) for x in resp["sites"]]
         self.domains = [x["domain"] for x in sites]
         self.own = set(resp.get("own", []))  # uploaded by the administrator: certbot has no say in these
-        changed = self.reload_due
+        changed, live = self.reload_due, self.live()  # looked at before reading: a renewal in this very moment is found the next time
         if primary:
             for d in self.domains:
                 if d in self.own:
@@ -1215,7 +1293,6 @@ class Agent:
         for d, pair in resp.get("certs", {}).items():
             if not primary or d in self.own:
                 changed |= store_cert(d, pair["fullchain"], pair["privkey"])
-        before = (self.applied, self.error)
         self.reload_due = changed  # stays set until nginx has really reloaded
         if self.catch_all is None:
             self.catch_all = catch_all_possible()
@@ -1226,11 +1303,26 @@ class Agent:
         if not self.error:
             self.applied, self.reload_due = resp["version"], False
             drop_lists(resp.get("lists") or {})
+        self.done = None if self.error else (self.basis(resp), live)
         self.health.sites = sites
+        self.certbot(resp, primary)
+        return before != (self.applied, self.error)
+
+    def live(self):
+        return {p: stamp(p) for d in self.domains for p in (f"{LIVE}/{d}/fullchain.pem", f"{LIVE}/{d}/privkey.pem")}
+
+    def basis(self, resp):
+        """Everything the files for nginx are made from, and the state of those files: while this stays the same there is nothing to do."""
+        conf = self.guard.s["conf"]
+        files = [HTTP_CONF, *glob.glob(SITES + "/cdn-*.conf"), *glob.glob(PAGES + "/*.html"), *glob.glob(LISTS + "/*.conf")]
+        files += [f"{CERTS}/{d}/{name}.pem" for d in self.domains for name in ("fullchain", "privkey")]
+        return (json.dumps([resp["sites"], resp.get("acme_proxy"), resp.get("lists"), resp.get("own"), [conf.get(k) for k in ("on", "free", "tune", "waf", "graphs", "secret")]]),
+                bool(self.guard.stop()), sorted(self.guard.s["attack"]), self.catch_all, {p: stamp(p) for p in files})
+
+    def certbot(self, resp, primary):
         if primary:
             self.issuer.request(resp.get("issue", []))
             self.issuer.ask(resp.get("cert_asks", []))
-        return before != (self.applied, self.error)
 
     def offline(self):
         """Panel unreachable: keep serving, and still pick up renewed certificates."""

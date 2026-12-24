@@ -316,7 +316,10 @@ class Test(unittest.TestCase):
         Path(A.NGINX_CONF).write_text(stock); A.tune_nginx(); new = Path(A.NGINX_CONF).read_text()
         self.assertIn("worker_connections 8192;", new); self.assertIn("worker_rlimit_nofile", new); A.tune_nginx(); self.assertEqual(new, Path(A.NGINX_CONF).read_text())
         Path(A.NGINX_CONF).write_text(stock); (TMP / "reject").touch(); A.tune_nginx(); self.assertEqual(stock, Path(A.NGINX_CONF).read_text())
-        mine = stock.replace("768", "1000"); (TMP / "reject").unlink(); Path(A.NGINX_CONF).write_text(mine); A.tune_nginx(); self.assertEqual(mine, Path(A.NGINX_CONF).read_text())
+        mine = stock.replace("768", "1000"); (TMP / "reject").unlink(); Path(A.NGINX_CONF).write_text(mine); A.tune_nginx()
+        self.assertEqual(mine.replace("events", "worker_shutdown_timeout 2h; # cdn-node\nevents"), Path(A.NGINX_CONF).read_text())
+        old = new.replace("worker_shutdown_timeout 2h; # cdn-node\n", ""); self.assertNotEqual(old, new); Path(A.NGINX_CONF).write_text(old); A.tune_nginx()
+        self.assertEqual(sorted(new.splitlines()), sorted(Path(A.NGINX_CONF).read_text().splitlines()))  # a node set up by an earlier version
 
     def test_https_origin_name(self):
         """The check must name the site, or servers with several sites refuse it."""
@@ -883,7 +886,7 @@ class Test(unittest.TestCase):
         self.assertEqual([self.store.country(ip) for ip in ("203.0.113.5", "203.0.113.200", "1.1.1.1", "::1")], ["RU", "CN", "ZZ", "ZZ"])
         self.assertEqual(L.merge_bad({"drop": {L.ipaddress.IPv4Network("45.9.0.0/16")}, "ipsum": {L.ipaddress.IPv4Network("45.9.1.2/32"), L.ipaddress.IPv4Network("46.1.1.1/32")}}), "d 45.9.0.0/16\nb 45.9.1.2/32\ni 46.1.1.1/32\n")
         for name, text in (("country", "1 2 CN; }\n"), ("country", "5 2 CN\n"), ("bad", "d 1.2.3.0/24;\n"), ("bad", "x 1.2.3.4/32\n")):
-            with self.assertRaises(ValueError): C.list_conf(name, text)
+            with self.assertRaises(ValueError): list(C.list_rows(name, text.splitlines(True)))
         # the panel's side
         ck = self.login()
         self.assertEqual(self.req("PUT", "/api/lists", {"ipsum": "block"}, ck)[0], 200); self.assertEqual(self.req("PUT", "/api/lists", {"ipsum": "x"}, ck)[0], 400); self.assertEqual(self.req("PUT", "/api/lists", {"x": "off"}, ck)[0], 400)
@@ -1156,6 +1159,37 @@ class Test(unittest.TestCase):
         go("req", "-new", "-config", d / "conf", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", f"/O=Test/CN={name}", "-keyout", d / "k", "-out", d / "r")
         go("ca", "-batch", "-notext", "-config", d / "conf", "-in", d / "r", "-out", d / "c", "-startdate", when(start - 1e-4), "-enddate", when(start + days), *(["-cert", ca[0], "-keyfile", ca[1]] if ca else ["-selfsign", "-keyfile", d / "k"]))
         return (d / "c").read_text(), (d / "k").read_text()
+
+    def test_idle_node(self):
+        """While nothing changes a node does next to nothing, but every change is still noticed with the next report."""
+        self.panel.save_site(SITE, "t"); root, n = self.node("one", "192.0.2.1"); live = root / "etc/letsencrypt/live/a.example.com"; make_cert(live, "a.example.com")
+        for _ in range(3): n.sync()
+        made, asked, real, run = [], [], A.desired_files, A.run
+        def files(*a): made.append(1); return real(*a)
+        def program(cmd, timeout=60): asked.append(cmd[0]); return run(cmd, timeout)
+        A.desired_files, A.run = files, program; self.addCleanup(setattr, A, "desired_files", real); self.addCleanup(setattr, A, "run", run)
+        def did():
+            made.clear(); n.sync(); return len(made)
+        self.assertEqual((did(), did()), (0, 0)); self.assertNotIn("nft", asked); self.assertNotIn("openssl", asked); self.assertIsNone(n.error)
+        n.guard.looked -= 61; n.sync(); n.sync(); self.assertEqual(asked.count("nft"), 1)  # the firewall is looked at once a minute
+        conf = root / "etc/nginx/sites-enabled/cdn-a.example.com.conf"; good = conf.read_text()
+        conf.write_text(good + "# edited by hand\n"); self.assertEqual((did(), did()), (1, 0)); self.assertEqual(conf.read_text(), good)
+        conf.unlink(); self.assertEqual((did(), did()), (1, 0)); self.assertEqual(conf.read_text(), good)
+        self.panel.save_site({**SITE, "origin_port": 8443}, "t", "a.example.com"); self.assertEqual((did(), did()), (1, 0)); self.assertIn("8443", conf.read_text()); self.assertEqual(n.applied, self.store.get("version"))
+        self.store.bump(); self.assertEqual(did(), 0); self.assertEqual(n.applied, self.store.get("version"))  # something that is no business of the node
+        old = (root / "etc/cdn-node/certs/a.example.com/fullchain.pem").read_text(); make_cert(live, "a.example.com"); reloads = (TMP / "reloads").read_text()
+        self.assertEqual((did(), did()), (1, 0)); self.assertNotEqual((root / "etc/cdn-node/certs/a.example.com/fullchain.pem").read_text(), old); self.assertGreater(len((TMP / "reloads").read_text()), len(reloads))
+        n.guard.s["attack"]["a.example.com"] = {"since": P.now(), "last": P.now(), "why": "x"}; self.assertEqual((did(), did()), (1, 0)); n.guard.s["attack"].clear(); self.assertEqual((did(), did()), (1, 0))
+        (TMP / "reject").touch(); self.panel.save_site({**SITE, "origin_port": 8444}, "t", "a.example.com")
+        try: self.assertEqual((did(), did()), (1, 1)); self.assertTrue(n.error)  # tried again until it works
+        finally: (TMP / "reject").unlink()
+        self.assertEqual((did(), did()), (1, 0)); self.assertIsNone(n.error)
+        # what the CDN takes itself
+        self.assertIn("own", json.loads(self.store.one("SELECT stats FROM nodes")["stats"]))
+        real_memory = A.memory; self.addCleanup(setattr, A, "memory", real_memory); A.memory = lambda pid: 1000 + pid % 2
+        self.assertEqual(A.own_use([]), {"agent": 1000 + os.getpid() % 2, "nginx": 0, "old": 0})
+        def gone(pid): raise OSError()
+        A.memory = gone; self.assertEqual(A.own_use([1]), {})
 
     def certbot(self, root, says="", days=90):
         """Stands in for certbot: writes down how it was called, then fails with a message or leaves a new certificate."""

@@ -6,6 +6,7 @@ A failed download never replaces what is already there.
 import bisect
 import gzip
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -35,8 +36,8 @@ def number(ip):
 
 def read_country(lines):
     """-> text the nodes understand: one range per line, sorted, neighbours of one country joined"""
-    out, last = [], None
-    for line in lines:
+    out, last, count, codes = io.StringIO(), None, 0, set()
+    for line in lines:  # one at a time: held all at once they need more memory than the rest of the panel
         a, b, cc = line.strip().split(",")[:3]
         a, b = number(a), number(b)
         if not re.fullmatch("[A-Z]{2}", cc) or b < a or last and a <= last[1]:
@@ -44,11 +45,15 @@ def read_country(lines):
         if last and last[2] == cc and last[1] + 1 == a:
             last[1] = b
         else:
+            if last:
+                out.write("%d %d %s\n" % tuple(last))
             last = [a, b, cc]
-            out.append(last)
-    if len(out) < 50000 or len({x[2] for x in out}) < 150:
+            count += 1
+            codes.add(cc)
+    if count < 50000 or len(codes) < 150:
         raise ValueError("国家数据不完整")
-    return "".join(f"{a} {b} {cc}\n" for a, b, cc in out)
+    out.write("%d %d %s\n" % tuple(last))
+    return out.getvalue()
 
 
 def read_bad(name, text):
@@ -78,10 +83,10 @@ def merge_bad(lists):
 
 class Country:
     """Compact: about 3 MB for the whole world."""
-    def __init__(self, text=""):
+    def __init__(self, lines=()):
         self.first, self.last, self.code, self.names = array("I"), array("I"), array("H"), []
         seen = {}
-        for line in text.splitlines():
+        for line in lines:
             a, b, cc = line.split()
             self.first.append(int(a))
             self.last.append(int(b))
@@ -131,16 +136,16 @@ class Lists(threading.Thread):
         os.replace(path + ".new", path)
 
     def _use(self, name, packed):
-        text = gzip.decompress(packed).decode("ascii")
-        if name == "country":
-            self.country = Country(text)
-        else:
-            bad = {k: set() for k in BAD}
-            for line in text.splitlines():
-                kind, net = line.split()
-                for k in ("drop",) * (kind in "db") + ("ipsum",) * (kind in "ib"):
-                    bad[k].add(ipaddress.IPv4Network(net))
-            self.bad = bad
+        with gzip.open(io.BytesIO(packed), "rt", encoding="ascii") as lines:
+            if name == "country":
+                self.country = Country(lines)
+            else:
+                bad = {k: set() for k in BAD}
+                for line in lines:
+                    kind, net = line.split()
+                    for k in ("drop",) * (kind in "db") + ("ipsum",) * (kind in "ib"):
+                        bad[k].add(ipaddress.IPv4Network(net))
+                self.bad = bad
         self.packed[name], self.hash[name] = packed, hashlib.sha256(packed).hexdigest()
 
     def store(self, name, text):
@@ -175,7 +180,7 @@ class Lists(threading.Thread):
                 try:
                     text = self.fetch(url)
                     if name == "country":
-                        self.store(name, read_country(text.splitlines()))
+                        self.store(name, read_country(io.StringIO(text)))
                         s["count"] = len(self.country.first)
                     else:
                         found = read_bad(name, text)

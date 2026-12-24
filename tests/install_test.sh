@@ -47,6 +47,21 @@ for i in $(seq 30); do cdnctl list | grep -q '在线' && break; sleep 2; done
 cdnctl list | tee /dev/stderr | grep -q '在线'
 cdn-panel node-update
 
+step "how much of the machine this takes"
+grep -q '^worker_shutdown_timeout 2h; # cdn-node$' /etc/nginx/nginx.conf
+ticks() { awk '{print $14 + $15 + $16 + $17}' "/proc/$(systemctl show -p MainPID --value "$1")/stat"; }
+sleep 45; A1=$(ticks cdn-node); B1=$(ticks cdn-panel)  # after the first reports
+exec 9<>/dev/tcp/127.0.0.1/80; printf 'GET / HTTP/1.1\r\nHost: %s\r\n' $D >&9; sleep 1; nginx -s reload  # an open connection keeps the worker from before
+sleep 60; echo "cpu ms per minute: node $((($(ticks cdn-node) - A1) * 10)), panel $((($(ticks cdn-panel) - B1) * 10))"
+grep -h VmRSS "/proc/$(systemctl show -p MainPID --value cdn-panel)/status"
+python3 - <<'P'
+import json, sqlite3
+own = json.loads(sqlite3.connect("file:/var/lib/cdn-panel/panel.db?mode=ro", uri=True).execute("SELECT stats FROM nodes").fetchone()[0])["own"]
+print("own:", own)
+assert 5 << 20 < own["agent"] < 60 << 20 and 1 << 20 < own["nginx"] < 200 << 20 and own["old"] >= 1, own
+P
+exec 9<&- 9>&-
+
 step "settings backup by command"
 cdnctl backup | grep '已备份到'; cdnctl backup - > /root/settings.gz; gzip -t /root/settings.gz
 [ "$(stat -c %a /var/lib/cdn-panel/backups)" = 700 ]
@@ -94,6 +109,7 @@ cdn-panel restart; cdn-panel logs 5 >/dev/null
 
 step "remove the node, keep the panel"
 cdn-panel node-uninstall --yes
+no grep -q cdn-node /etc/nginx/nginx.conf
 gone /opt/cdn-node /etc/cdn-node /var/lib/cdn-node /etc/nginx/conf.d/cdn-http.conf /etc/systemd/system/cdn-node.service
 sleep 1; get https://$D/healthz
 

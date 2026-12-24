@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.8.2"  # same as the VERSION file
+VERSION = "1.8.3"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -441,25 +441,29 @@ LIST_MODES = ("off", "check", "block")
 LIST_KINDS = {"d": ("drop",), "i": ("ipsum",), "b": ("drop", "ipsum")}
 
 
-def list_conf(name, text):
-    """Lists arrive as plain data. -> rows for an nginx geo block, or ValueError when a single line is not what it should be"""
-    out, last = [], -1
-    if name == "country":
-        dotted = lambda n: f"{n >> 24}.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}"
-        for a, b, cc in re.findall(r"^([0-9]{1,10}) ([0-9]{1,10}) ([A-Z]{2})$", text, re.M | re.A):
-            a, b = int(a), int(b)
+def list_rows(name, lines):
+    """Lists arrive as plain data. Yields rows for an nginx geo block, or raises ValueError when a single line is not what it should be.
+    One line at a time: the list of countries has 300,000 of them, too many for a small machine to hold at once."""
+    last, some = -1, False
+    dotted = lambda n: f"{n >> 24}.{n >> 16 & 255}.{n >> 8 & 255}.{n & 255}"
+    shape = re.compile({"country": r"([0-9]{1,10}) ([0-9]{1,10}) ([A-Z]{2})\n", "bad": r"([dib]) ([0-9.]{7,15}/[0-9]{1,2})\n"}[name])
+    for line in lines:
+        m = shape.fullmatch(line)
+        if not m:
+            raise ValueError(f"{name} list has unexpected lines")
+        some = True
+        if name == "country":
+            a, b = int(m[1]), int(m[2])
             if not last < a <= b < 2**32:
                 raise ValueError("country list is not in order")
             last = b
-            out.append(f"{dotted(a)}-{dotted(b)} {cc};\n")
-    elif name == "bad":
-        for kind, net in re.findall(r"^([dib]) ([0-9.]{7,15}/[0-9]{1,2})$", text, re.M | re.A):
-            if ipaddress.IPv4Network(net).prefixlen < 8:
+            yield f"{dotted(a)}-{dotted(b)} {m[3]};\n"
+        else:
+            if ipaddress.IPv4Network(m[2]).prefixlen < 8:
                 raise ValueError("network too large")
-            out.append(f"{net} {kind};\n")
-    if not out or len(out) != text.count("\n"):
+            yield f"{m[2]} {m[1]};\n"
+    if not some:
         raise ValueError(f"{name} list has unexpected lines")
-    return "".join(out)
 
 
 def http_conf(free=(), files=None, mode=None, graphs=(), waf=None):

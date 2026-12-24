@@ -6,6 +6,7 @@ Every reader turns its answer into the same rows:
   reset, expires (YYYY-MM-DD), online, mem (bytes), boot (unix time)
 """
 import calendar
+import functools
 import http.client
 import ipaddress
 import json
@@ -31,6 +32,12 @@ class ProbeError(ValueError):
 
 
 # ---------- one careful request ----------
+@functools.cache
+def tls():
+    """Reading the system's certificates is the slow part of a request, so it is done once."""
+    return ssl.create_default_context()
+
+
 def clean_url(raw):
     """Only scheme, host and port are kept."""
     text = str(raw or "").strip()
@@ -88,7 +95,7 @@ def request(url, path, headers=(), body=None, private=False):
                 if i == len(ips[:3]) - 1:
                     raise
         sock.settimeout(TIMEOUT)
-        conn.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname) if u.scheme == "https" else sock
+        conn.sock = tls().wrap_socket(sock, server_hostname=u.hostname) if u.scheme == "https" else sock
         conn.request("GET" if body is None else "POST", path, None if body is None else json.dumps(body),
                      {"User-Agent": "cdn-panel", "Accept": "application/json", "Host": u.netloc,
                       **({"Content-Type": "application/json"} if body is not None else {}), **dict(headers)})
