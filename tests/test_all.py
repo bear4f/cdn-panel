@@ -1119,6 +1119,7 @@ class Test(unittest.TestCase):
         near, pick = {"mode": "near", "nodes": []}, lambda *ids: {"mode": "pick", "nodes": list(ids)}
         # with the way to the origin counted n2 wins, without it n1
         self.assertEqual(R.plan("a.com", ["ip2"], ns), R.plan("a.com", ["ip2"], ns, way=R.AUTO)); self.assertIn("ip2", go([], R.AUTO)[1]); self.assertNotIn("ip1", go([], R.AUTO)[1])
+        self.assertEqual([(r["name"], r["near"], r["far"], r["cost"]) for r in R.plan("a.com", ["ip1"], ns)["rows"]], [("n2", 150, 100, 150), ("n3", 170, 120, 180), ("n1", 60, 900, 460)])
         self.assertEqual(go([], near), ("change", ["ip1"], False)); self.assertEqual(go(["ip1"], near)[0], "ok")
         # chosen by hand: exactly these, also a slow or a new one, more than the rules would take
         self.assertEqual(go(["ip2"], pick(3)), ("change", ["ip3"], False)); self.assertEqual(go(["ip3"], pick(3)), ("ok", ["ip3"], False))

@@ -18,7 +18,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bear4f/cdn-panel/main/instal
 
 ```
 自建 CDN 管理
-  面板  运行中  1.9.0  https://cdn.example.com
+  面板  运行中  1.9.1  https://cdn.example.com
   节点  这台机器不是节点
 
 面板
@@ -173,6 +173,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bear4f/cdn-panel/main/instal
 - **自己指定**：固定用勾选的一台或几台。它们都出问题时才临时用别的。
 
 DNS 放在 Cloudflare、并且在“故障切换”里填过令牌的域名，保存时可以一起改好解析。改之前会先确认新节点能打开网站；解析指向别的服务器时不会动。
+
+有更快的节点时，总览页会提醒。点“看原因并处理”可以看到两台节点的对比，直接改过去，或者固定用现在的节点、不再提醒。不处理也不影响网站使用。
 
 同一个域名的所有访客用的是同一组节点。按访客所在地区分配，需要支持分线路解析的 DNS 服务，面板目前不支持。
 

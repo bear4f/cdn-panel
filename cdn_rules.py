@@ -137,14 +137,15 @@ def _choose(pool, used, rule):
 
 
 def plan(domain, dns_ips, nodes, rule=RULE, way=AUTO):
-    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why}], lost: none of the chosen nodes works}"""
+    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why,near,far}], lost: none of the chosen nodes works}
+    near: score of the lines to the mainland, far: milliseconds to the origin; both only explain the cost"""
     any_cert = any(domain in n["certs"] for n in nodes if n["online"])
     any_origin = any(origin_ok(n["health"][domain]) for n in nodes if n["online"] and domain in n["health"])
     ready, rows = [], []
     for n in nodes:
         why = blocked(n, domain, any_cert, any_origin)
         q = n.get("quality") or {}
-        item = {"id": n["id"], "name": n["name"], "ip": n["ip"], "role": "off" if why else "backup", "why": why, "cost": None}
+        item = {"id": n["id"], "name": n["name"], "ip": n["ip"], "role": "off" if why else "backup", "why": why, "cost": None, "near": q.get("score"), "far": q.get("origin", {}).get(domain)}
         rows.append(item)
         if not why:
             ready.append((n, q, item))
@@ -165,7 +166,7 @@ def plan(domain, dns_ips, nodes, rule=RULE, way=AUTO):
         item["used"] = n["ip"] in dns_ips
     items, order = [i for _, _, i in ready], {"active": 0, "backup": 1, "new": 2, "off": 3}
     chosen = [i for i in items if way["mode"] == "pick" and i["id"] in way["nodes"]]
-    done = lambda status, want: {"status": status, "want": want, "lost": way["mode"] == "pick" and not chosen, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why")} for i in
+    done = lambda status, want: {"status": status, "want": want, "lost": way["mode"] == "pick" and not chosen, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why", "near", "far")} for i in
                                  sorted(rows, key=lambda i: (order[i["role"]], i["cost"] if i["cost"] is not None else 9999, i["id"]))]}
     if not items:
         return done("none", [])

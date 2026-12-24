@@ -293,7 +293,7 @@ function versionBox(n, d) {
 const ISP = { telecom: '电信', unicom: '联通', mobile: '移动' };
 const ROLE = { active: ['good', 'ok', '主力'], backup: ['', 'server', '备用'], new: ['warn', 'wait', '观察期'], off: ['bad', 'x', '暂不使用'] };
 const changes = d => d.sites.filter(x => x.plan?.status === 'change' && x.dns !== 'none' && x.dns !== 'other').map(x =>
-  h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, h('a', { href: '#/site/' + x.domain, class: 'strong' }, d.can_dns ? '去修改' : '查看原因')));
+  h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, h('button', { class: 'link', type: 'button', onclick: () => moveBox(x, d) }, '看原因并处理')));
 const WAY = { auto: ['综合最快', '到大陆的速度和回源速度一起算，有更快的节点时会建议换'], near: ['离大陆最近', '只看大陆三网到节点的速度，不管回源多远。适合图片、下载这类大多能从缓存直接返回的网站'], pick: ['自己指定', '固定用你勾选的节点。它们都出问题时，才临时用别的'] };
 const nodeName = (d, ip) => d.nodes.find(n => n.ip === ip)?.name || ip;
 function alerts(d) {
@@ -382,11 +382,39 @@ function finder(key, list, text, filters, view) {
 }
 // says what happened to the DNS records after a change of nodes
 const dnsSaid = (r, x) => toast(r.error ? `方案已保存。${r.error}` : r.changed ? '已修改 Cloudflare 解析，几分钟内生效' : x || '已保存', !!r.error);
-const pointBox = x => confirmBox('修改 Cloudflare 解析？', `${x.domain} 的 A 记录会改为 ${x.plan.want.join('、')}。修改前会先确认新节点能打开网站，打不开就不改。`, '修改', async () => {
-  const r = await api(`sites/${x.domain}/dns`, 'POST');
-  if (r.error) throw new Error(r.error);
-  dnsSaid(r, '解析已经是这样，不用修改');
-}, false);
+// why another node is suggested, in words and as a sum
+function moveWhy(x) {
+  const rows = x.plan.rows, now = rows.filter(r => x.dns_ips.includes(r.ip)), want = rows.filter(r => x.plan.want.includes(r.ip));
+  const names = l => l.map(r => r.name).join('、'), leave = now.filter(r => !want.includes(r)), join = want.filter(r => !now.includes(r)), off = leave.filter(r => r.role === 'off');
+  const a = leave[0], b = join[0] || want[0], known = a && b && a.cost != null && b.cost != null, hit = x.traffic.req >= 100 && x.traffic.hits / x.traffic.req;
+  const text = x.way.mode === 'pick' && !x.plan.lost ? `你给这个域名指定了 ${names(want)}，但解析还没有改过去。`
+    : off.length ? `${off.map(r => `${r.name}现在${r.why}`).join('；')}，所以要换到 ${names(want)}。`
+    : !leave.length ? `${names(join)} 和现在的节点差不多快。两台一起用，一台出问题时另一台还能服务。`
+    : !join.length ? `${names(leave)} 比 ${names(want)} 慢不少，建议只留快的。`
+    : !known ? `${names(want)} 的测量结果更好。`
+    : a.near < b.near && x.way.mode !== 'near' ? `${a.name} 离大陆更近，但到你的源站要 ${a.far} 毫秒，${b.name} 只要 ${b.far} 毫秒。` + (hit !== false && hit < .5 ? `这个网站近期只有 ${Math.round(hit * 100)}% 的请求能从缓存直接返回，其余都要去源站取，` : '没有缓存的内容都要去源站取，') + `合起来 ${b.name} 更快。`
+    : `${b.name} 到大陆的速度比 ${a.name} 更好` + (a.far > b.far && x.way.mode !== 'near' ? '，到源站也更快。' : '。');
+  const list = [...now, ...join], back = r => r.cost - r.near;
+  return [h('p', {}, text), list.length > 0 && h('div', { class: 'scroll' }, h('table', { class: 'sum' }, h('thead', {}, h('tr', {}, h('th', {}, ''), list.map(r => h('th', { class: 'n' }, r.name, h('br'), h('span', { class: 'small muted' }, [now.includes(r) && '现在', want.includes(r) && '建议'].filter(Boolean).join(' · ')))))),
+    h('tbody', {}, h('tr', {}, h('td', {}, '大陆访客到节点'), list.map(r => h('td', { class: 'n' }, r.near == null ? '—' : `${r.near} 分`))),
+      x.way.mode !== 'near' && h('tr', {}, h('td', {}, '节点到源站'), list.map(r => h('td', { class: 'n' }, r.cost == null ? '—' : `+ ${back(r)} 分`, r.far != null && h('span', { class: 'small muted' }, h('br'), `${r.far} 毫秒`)))),
+      h('tr', { class: 'total' }, h('td', {}, '合计，越低越快'), list.map(r => h('td', { class: 'n' }, r.role === 'off' ? r.why : r.cost == null ? '还没有结果' : `${r.cost} 分`))))))];
+}
+const canPoint = (x, d) => d.can_dns && !x.plan.lost && ['ok', 'partial'].includes(x.dns);
+function moveBox(x, d) {
+  const now = d.nodes.filter(n => x.dns_ips.includes(n.ip)), err = h('p', { class: 'err', role: 'alert' });
+  const act = (text, cls, fn) => h('button', { class: 'btn ' + cls, type: 'button', onclick: async e => {
+    const all = dl.querySelectorAll('.db button'); all.forEach(b => { b.disabled = true; }); e.currentTarget.classList.add('busy'); err.textContent = '';
+    try { await fn(); dl.close(); render(true); } catch (y) { err.textContent = y.message; }
+    all.forEach(b => { b.disabled = false; b.classList.remove('busy'); });
+  } }, text);
+  const go = canPoint(x, d) && act('改到建议的节点', 'pri', async () => { const r = await api(`sites/${x.domain}/dns`, 'POST'); if (r.error) throw new Error(r.error); dnsSaid(r, '解析已经是这样，不用修改'); });
+  // a node that is down is nothing to hold on to
+  const stay = x.way.mode !== 'pick' && x.dns === 'ok' && now.length > 0 && !x.plan.rows.some(r => r.role === 'off' && x.dns_ips.includes(r.ip)) && act('不换，保持现在的', 'lead', async () => { await api(`sites/${x.domain}/way`, 'PUT', { mode: 'pick', nodes: now.map(n => n.id) }); toast('已固定用现在的节点，不再提醒'); });
+  const dl = dialog(x.way.mode === 'pick' && !x.plan.lost ? '解析还没有改' : '为什么建议换节点', h('p', { class: 'small muted' }, x.domain), h('div', { class: 'why' }, moveWhy(x),
+    h('p', { class: 'small muted' }, go ? `点“改到建议的节点”，面板会把 Cloudflare 的 A 记录改为 ${x.plan.want.join('、')}。改之前先确认新节点能打开网站，打不开就不改。` : `请到 DNS 服务商把 A 记录改为 ${x.plan.want.join('、')}。` + (d.can_dns ? '' : '在“防护规则 → 故障切换”填好 Cloudflare 令牌后，可以在这里一键修改。'),
+      stay && '不处理也不影响使用，网站照常能打开。')), err, h('div', { class: 'actions' }, stay, go || h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '知道了')));
+}
 async function wayBox(x, d) {
   const w = await api(`sites/${x.domain}/way`), name = ips => ips.map(ip => nodeName(d, ip)).join('、') || '没有可用的节点';
   const list = h('div', { class: 'picks one sub' }, w.nodes_all.map(n => h('label', {}, h('input', { type: 'checkbox', 'data-pick': 'node', value: n.id, checked: w.nodes.includes(n.id) }), h('span', { class: 'wrap' }, n.name),
@@ -408,7 +436,7 @@ function planCard(x, d) {
   return h('section', { class: 'card plan' }, h('div', { class: 'row' }, h('h2', {}, '节点分配'), h('button', { class: 'btn', onclick: () => wayBox(x, d).catch(e => toast(e.message, true)) }, '选择节点')),
     h('div', { class: 'row' }, h('span', { class: 'muted' }, '方案'), h('b', {}, WAY[x.way.mode][0])),
     p.lost && h('p', { class: 'small badt' }, '你指定的节点现在都不能用，先用别的顶上。'), h('p', { class: 'small muted' }, say),
-    p.status === 'change' && !p.lost && d.can_dns && ['ok', 'partial'].includes(x.dns) && h('p', {}, h('button', { class: 'btn pri', onclick: () => pointBox(x) }, '修改 Cloudflare 解析')),
+    p.status === 'change' && ['ok', 'partial'].includes(x.dns) && h('p', {}, h('button', { class: 'btn pri', onclick: () => moveBox(x, d) }, '看原因并处理')),
     p.rows.map(r => h('div', { class: 'row' }, h('span', {}, h('b', {}, r.name), r.why && h('span', { class: 'small muted' }, h('br'), r.why)),
       h('span', { class: 'actions' }, r.cost != null && h('span', { class: 'small muted' }, `${r.cost} 分`), tag(...ROLE[r.role])))));
 }
