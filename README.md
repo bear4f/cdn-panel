@@ -18,7 +18,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bear4f/cdn-panel/main/instal
 
 ```
 自建 CDN 管理
-  面板  运行中  1.10.0 https://cdn.example.com
+  面板  运行中  1.10.1 https://cdn.example.com
   节点  这台机器不是节点
 
 面板

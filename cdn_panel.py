@@ -1304,7 +1304,7 @@ class Panel:
                           "cert_start": next((n["certs"][d].get("start") for n in nodes if d in n["certs"]), 0),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
-        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "failover": self.cf.active(), "due": self.cf.due(), "can_dns": bool(self.s.get("cf_token")), "visits": self.visits.view, "health": self.health.result,
+        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "failover": self.cf.active(), "due": self.cf.due(), "can_dns": bool(self.s.get("cf_token")), "visits": self.visits.view, "health": self.health.view(nodes),
                 "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
@@ -1687,7 +1687,7 @@ class Handler(BaseHTTPRequestHandler):
             case ("DELETE", "offsite"):
                 p.offsite.stop(actor)
             case ("GET", "health"):
-                return self.send(200, p.health.result if p.health.result["at"] else p.health.look())
+                return self.send(200, p.health.view() if p.health.result["at"] else p.health.look())
             case ("POST", "health", "check"):
                 return self.send(200, p.health.look())
             case ("POST", "health", "ignore"):

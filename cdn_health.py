@@ -15,6 +15,7 @@ import cdn_rules as rules
 DAY = 86400
 NAMES = {"flood": "一直失败的请求", "errors": "源站报错", "slow": "源站速度", "plain": "回源加密", "totp": "两步验证", "guard": "防刷总开关", "waf": "WAF 防火墙", "copies": "异地备份",
          "failover": "故障切换", "room": "节点内存和磁盘", "quota": "流量额度", "update": "面板版本"}
+LOGS = ("flood", "errors", "slow")  # these read a whole day of the log; all others only compare settings and are cheap
 CODES = {500: "源站程序内部出错", 502: "节点连不上源站，或者连接被源站中断", 503: "源站暂时不接受请求，多半是同时来的请求太多", 504: "源站太久没有回应"}
 KNOWN = ((r"^/api/clients/", "Komari 监控客户端"), (r"^/proto\.NezhaService|^/api/v1/(server|service)", "哪吒监控客户端"))
 
@@ -36,6 +37,7 @@ class Health(threading.Thread):
     def __init__(self, panel):
         super().__init__(daemon=True)
         self.p, self.s, self.lock, self.result, self.asked = panel, panel.s, threading.Lock(), {"at": 0, "found": []}, 0
+        self.logs, self.checked, self.seen = [], [], {}
 
     # ---------- what the administrator does not want to see ----------
     def hidden(self):
@@ -60,24 +62,53 @@ class Health(threading.Thread):
     # ---------- the checks ----------
     def look(self):
         with self.lock:
-            found, checked = [], []
-            off = self.hidden()
-            sites, nodes = [s for s in self.s.sites("enabled=1") if not s["options"]["maint"]], [n for n in self.p.nodes_view() if n["joined"]]
+            off, sites, nodes = self.hidden(), self._sites(), self.p.nodes_view()
             with self.s.reader() as read:
                 self.read = read
-                for kind in NAMES:
-                    try:
-                        rows = getattr(self, "_" + kind)(sites, nodes, lambda k, kind=kind: f"{kind}:{k}" in off)
-                    except sqlite3.Error as exc:
-                        print("health:", kind, exc, flush=True)
-                        continue
-                    if rows is not None:
-                        checked.append(kind)
-                        found += [{"kind": kind, **r, "keys": [f"{kind}:{k}" for k in r["keys"]]} for r in rows]
-            found.sort(key=lambda r: ("bad", "warn", "tip").index(r["level"]))
-            bad = {r["kind"] for r in found}
-            self.result = {"at": int(time.time()), "found": found, "good": [NAMES[k] for k in checked if k not in bad], "hidden": len(off)}
+                try:
+                    self.seen = {r["domain"]: r["n"] for r in read("SELECT domain, count(*) n FROM requests WHERE ts>? AND act LIKE 'waf%' AND blocked=0 GROUP BY domain", time.time() - 7 * DAY)}
+                except sqlite3.Error as exc:
+                    print("health: waf", exc, flush=True)
+                self.logs, self.checked = self._check(LOGS, sites, nodes, off)
+            return self._publish(sites, nodes, off, int(time.time()))
+
+    def view(self, nodes=None):
+        """The last check-up with everything that only depends on settings looked at again, so that a problem just solved is gone at once."""
+        if not self.result["at"] or not self.lock.acquire(blocking=False):  # a check-up is running: do not make the page wait for it
             return self.result
+        try:
+            return self._publish(self._sites(), nodes or self.p.nodes_view(), self.hidden(), self.result["at"])
+        finally:
+            self.lock.release()
+
+    def _sites(self):
+        return [s for s in self.s.sites("enabled=1") if not s["options"]["maint"]]
+
+    def _check(self, kinds, sites, nodes, off):
+        found, checked, nodes = [], [], [n for n in nodes if n["joined"]]
+        for kind in kinds:
+            try:
+                rows = getattr(self, "_" + kind)(sites, nodes, lambda k, kind=kind: f"{kind}:{k}" in off)
+            except sqlite3.Error as exc:
+                print("health:", kind, exc, flush=True)
+                continue
+            if rows is not None:
+                checked.append(kind)
+                found += [{"kind": kind, **r, "keys": [f"{kind}:{k}" for k in r["keys"]]} for r in rows]
+        return found, checked
+
+    def _publish(self, sites, nodes, off, at):
+        denied = {s["domain"]: s["options"]["ip_deny"] for s in sites}
+
+        def still(r):  # the site is still in use, and the address was not blocked meanwhile
+            d, _, ip = r["keys"][0].split(":", 1)[1].partition("|")
+            return r["keys"][0] not in off and d in denied and ip not in denied[d]
+        found, checked = self._check([k for k in NAMES if k not in LOGS], sites, nodes, off)
+        found, checked = [r for r in self.logs if still(r)] + found, self.checked + checked
+        found.sort(key=lambda r: ("bad", "warn", "tip").index(r["level"]))
+        bad = {r["kind"] for r in found}
+        self.result = {"at": at, "found": found, "good": [n for k, n in NAMES.items() if k in checked and k not in bad], "hidden": len(off)}
+        return self.result
 
     def _flood(self, sites, nodes, off):
         """One address whose requests nearly all fail, hour after hour: usually something forgotten on a server."""
@@ -150,7 +181,7 @@ class Health(threading.Thread):
         none = [s["domain"] for s in sites if s["options"]["waf"] == "off" and not off(s["domain"])]
         if none:
             out.append({"level": "tip", "keys": none, "title": f"{len(none)} 个域名没有开 WAF", "why": f"{listed(none)}：扫描漏洞、注入一类的请求会直接到达源站。可以先设为“只记录”，看几天日志再决定要不要拦截。", "do": [{"t": "去设置", "to": f"#/site/{none[0]}/security"}]})
-        seen = {r["domain"]: r["n"] for r in self.read("SELECT domain, count(*) n FROM requests WHERE ts>? AND act LIKE 'waf%' AND blocked=0 GROUP BY domain", t - 7 * DAY)}
+        seen = self.seen
         hit = [s["domain"] for s in sites if s["options"]["waf"] == "log" and old(s) and seen.get(s["domain"], 0) >= 20 and not off(s["domain"])]
         if hit:
             out.append({"level": "tip", "keys": hit, "title": f"{len(hit)} 个域名的 WAF 只记录，不拦截", "why": f"近 7 天在 {listed(hit)} 发现 {sum(seen[d] for d in hit):,} 次可疑请求，都放行了。先看日志里有没有正常的请求被误认，没有的话可以改成拦截。",
@@ -191,6 +222,8 @@ class Health(threading.Thread):
         return out
 
     def _quota(self, sites, nodes, off):
+        if self.s.get("probe_url") and not self.p.probe.at and not self.p.probe.error:
+            return None  # just started: the monitor, which may know the figures, has not answered yet
         hit = [n for n in nodes if not rules.usage(n)[1] and not off(n["ip"])]
         return [{"level": "tip", "keys": [n["ip"] for n in hit], "title": f"{len(hit)} 台节点没有填每月流量", "why": f"{listed([n['name'] for n in hit])}：面板不知道额度，快用完时不能提醒，也不会自动停用。流量不限的机器可以忽略这条。",
                  "do": [{"t": "去填写", "to": "#/nodes"}]}] if hit else []

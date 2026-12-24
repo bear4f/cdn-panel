@@ -425,6 +425,17 @@ class Test(unittest.TestCase):
         self.req("POST", "/api/health/ignore", {"keys": ["plain:a.example.com"], "days": 0}, ck); self.panel.save_site({"origin_scheme": "http"}, "t", "b.example.com")
         self.assertEqual([x["keys"] for x in H.look()["found"] if x["kind"] == "plain"], [["plain:b.example.com"]])  # only the new one
         r = self.req("POST", "/api/health/restore", {}, ck)[1]; self.assertEqual((r["hidden"], [x["keys"] for x in r["found"] if x["kind"] == "plain"]), (0, [["plain:a.example.com", "plain:b.example.com"]]))
+        # what was put right disappears without waiting for the next check-up; the logs are not read again for that
+        seen = lambda: {k for x in self.req("GET", "/api/overview", cookie=ck)[1]["health"]["found"] for k in x["keys"]}
+        at, checks = H.result["at"], []; before = seen(); self.assertLessEqual({"quota:192.0.2.1", "quota:192.0.2.2", "flood:b.example.com|192.0.2.2"}, before)
+        with mock.patch.object(H, "_flood", lambda *a: checks.append(1)):
+            self.store.run("UPDATE nodes SET limit_gb=1024 WHERE ip='192.0.2.1'"); now = seen(); self.assertNotIn("quota:192.0.2.1", now); self.assertIn("quota:192.0.2.2", now)
+            self.store.run("UPDATE nodes SET limit_gb=500"); self.assertFalse([k for k in seen() if k.startswith("quota")])
+            self.panel.save_site({"options": {"ip_deny": ["192.0.2.2"]}}, "t", "b.example.com"); self.assertNotIn("flood:b.example.com|192.0.2.2", seen())
+            with H.lock: self.assertIn("found", self.req("GET", "/api/overview", cookie=ck)[1]["health"])  # never waits for a check-up under way
+        self.assertEqual((checks, H.result["at"]), ([], at))
+        self.store.run("UPDATE nodes SET limit_gb=NULL"); self.store.set("probe_url", "https://probe.example.com"); self.assertFalse([k for k in seen() if k.startswith("quota")])  # the monitor may know it
+        self.panel.probe.error = "x"; self.assertIn("quota:192.0.2.1", seen()); self.panel.probe.error = None; self.store.set("probe_url", "")
         self.panel.updater.latest = {"at": time.time(), "commit": "0" * 40, "version": "99.0.0"}; self.assertIn("99.0.0", [x for x in H.look()["found"] if x["kind"] == "update"][0]["title"])
         self.assertEqual(self.req("GET", "/api/health")[0], 401); self.assertEqual(self.req("GET", "/api/health", cookie=ck)[0], 200)
 

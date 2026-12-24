@@ -335,7 +335,7 @@ function todoCard(d) {
     const r = d.health, all = [...now, ...r.at ? r.found : []].map((x, i) => [rank[x.level], i, x]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]), n = all.length, bad = all.some(x => x.level === 'bad');
     const more = n > few && h('button', { class: 'link', type: 'button', 'aria-expanded': String(!!state.open), onclick: () => { state.open = !state.open; paint(); } }, state.open ? '收起' : `展开全部 ${n} 项`);
     box.replaceChildren(h('div', { class: 'row todoh' }, h('h2', {}, '待处理', n > 0 && h('span', { class: 'badge' + (bad ? '' : ' calm') }, String(n))), h('span', { class: 'actions' }, r.at > 0 && h('span', { class: 'small muted' }, cn(r.at, hm) + ' 检查'), h('button', { class: 'link', type: 'button', onclick: run('check', {}, '已重新检查') }, '重新检查'))),
-      n ? h('ul', { class: 'found' }, all.slice(0, state.open ? n : few).map(x => issueRow(x.do ? { ...x, act: x.do.map(act) } : x, x.do && h('button', { class: 'link', type: 'button', onclick: () => hide(x) }, '忽略')))) : h('p', { class: 'allok' }, icon('ok'), r.at ? '没有需要处理的问题。每 15 分钟自动检查一次。' : '没有发现问题。面板刚启动，稍后会有完整的检查结果。'),
+      n ? h('ul', { class: 'found' }, all.slice(0, state.open ? n : few).map(x => issueRow(x.do ? { ...x, act: x.do.map(act) } : x, x.do && h('button', { class: 'link', type: 'button', onclick: () => hide(x) }, '忽略')))) : h('p', { class: 'allok' }, icon('ok'), r.at ? '没有需要处理的问题。改了设置会马上重新判断，访问日志每 15 分钟检查一次。' : '没有发现问题。面板刚启动，稍后会有完整的检查结果。'),
       h('div', { class: 'row foot0' }, more || h('span', { class: 'small muted' }, r.good.length ? `正常：${r.good.join('、')}` : ''), r.hidden > 0 && h('button', { class: 'link', type: 'button', onclick: run('restore', {}, '已恢复全部提醒') }, `已忽略 ${r.hidden} 项，恢复`)));
   };
   paint();
