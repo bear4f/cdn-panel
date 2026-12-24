@@ -274,7 +274,7 @@ class Failover(threading.Thread):
             swap = []  # another record already works, taking the broken ones out is enough
         else:
             tuned = self.p.rules()[0]["plan"]
-            plan = rules.plan(domain, sorted(ips), nodes, tuned)
+            plan = rules.plan(domain, sorted(ips), nodes, tuned, self.p.way(domain))
             order = plan["want"] + [r["ip"] for r in plan["rows"] if r["ip"] not in plan["want"]]
             swap = [ip for ip in order if ip in fine and ip not in stay and self.reach(ip, domain)][:max(1, min(len(down), len(plan["want"])))]
             if not swap:
@@ -318,6 +318,43 @@ class Failover(threading.Thread):
         self.keep(domain, {**entry, "moved": None})
         self.s.event(actor, f"{domain}：解析切回 {'、'.join(names[ip] for ip in want)}")
         self.p.dns.wake.set()
+
+    def point(self, domain, actor):
+        """The user asks for it: point the A records at the nodes that the domain should use now. -> did anything change"""
+        token = self.s.get("cf_token")
+        if not token:
+            raise ValueError("还没有填写 Cloudflare 令牌，请到“防护规则 → 故障切换”里填写")
+        with self.lock:
+            path, now = self.records(token, domain)
+            nodes = self.p.nodes_view()
+            names, ips = {n["ip"]: n["name"] for n in nodes}, {r["content"] for r in now}
+            if not now:
+                raise CfError("Cloudflare 里没有这个域名的 A 记录，请先手动添加")
+            if not ips <= set(names):
+                raise CfError(f"解析现在指向别的服务器（{'、'.join(sorted(ips - set(names)))}）。为避免误改，第一次请在 Cloudflare 手动改到节点")
+            way = self.p.way(domain)
+            plan = rules.plan(domain, sorted(ips), nodes, self.p.rules()[0]["plan"], way)
+            want = plan["want"]
+            if not want:
+                raise CfError("现在没有可用的节点")
+            if plan["lost"]:
+                raise CfError("你指定的节点现在都不能用，解析没有修改")
+            bad = [names[ip] for ip in want if ip not in ips and not self.reach(ip, domain)]
+            if bad:
+                raise CfError(f"{'、'.join(bad)} 现在打不开这个网站，解析没有修改")
+            entry = self.state().get(domain) or {}
+            settle = lambda: entry.get("moved") and self.keep(domain, {**entry, "moved": None})
+            if set(want) == ips:
+                if way["mode"] == "pick":  # chosen by hand, so an earlier automatic move is not undone later
+                    settle()
+                return False
+            like = {k: now[0][k] for k in ("ttl", "proxied") if now[0].get(k) is not None}
+            self.apply(token, path, [r for r in now if r["content"] not in want],
+                       [{"type": "A", "name": domain, **like, "content": ip} for ip in want if ip not in ips])
+            settle()
+            self.s.event(actor, f"{domain}：解析改为 {'、'.join(names[ip] for ip in want)}")
+        self.p.dns.wake.set()
+        return True
 
     def back(self, domain, actor):
         with self.lock:

@@ -587,6 +587,47 @@ class Panel:
         self.dns.wake.set()
         return site
 
+    # which nodes a domain uses: only the panel needs to know, so nodes are not told
+    def ways(self):
+        return json.loads(self.s.get("ways") or "{}")
+
+    def way(self, domain):
+        return self.ways().get(domain) or rules.AUTO
+
+    def way_view(self, domain):
+        """The choices for one domain and where each of them leads now."""
+        self.site(domain)
+        nodes, rule, found = self.nodes_view(), self.rules()[0]["plan"], self.dns.result.get(domain) or []
+        plans = {m: rules.plan(domain, found, nodes, rule, {"mode": m, "nodes": []}) for m in ("auto", "near")}
+        costs = {m: {r["id"]: r["cost"] for r in p["rows"]} for m, p in plans.items()}
+        role = {r["id"]: r for r in plans["auto"]["rows"]}
+        return {**self.way(domain), "dns": bool(self.s.get("cf_token")), "want": {m: p["want"] for m, p in plans.items()},
+                "nodes_all": [{"id": n["id"], "name": n["name"], "ip": n["ip"], "auto": costs["auto"].get(n["id"]), "near": costs["near"].get(n["id"]),
+                               "new": role[n["id"]]["role"] == "new",
+                               "why": role[n["id"]]["why"] if role[n["id"]]["role"] == "off" else None} for n in nodes]}
+
+    def way_save(self, domain, raw, actor):
+        """-> what became of the DNS records: changed, or why not"""
+        with LOCK:
+            self.site(domain)
+            nodes = {n["id"]: n["name"] for n in self.s.all("SELECT id,name FROM nodes")}
+            new, all_ = rules.clean_way(raw, nodes), self.ways()
+            if new != self.way(domain):
+                all_.pop(domain, None)
+                if new["mode"] != "auto":
+                    all_[domain] = new
+                self.s.set("ways", json.dumps(all_))
+                self.s.event(actor, f"{domain} 的节点方案改为：{rules.WAYS[new['mode']]}" + (f"（{'、'.join(nodes[i] for i in new['nodes'])}）" if new["nodes"] else ""))
+        return self.point(domain, actor) if raw.get("dns") is True else {"changed": False, "error": ""}
+
+    def point(self, domain, actor):
+        if not self.site(domain)["enabled"]:
+            return {"changed": False, "error": "这个域名已停用，解析没有修改"}
+        try:
+            return {"changed": self.cf.point(domain, actor), "error": ""}
+        except ValueError as exc:
+            return {"changed": False, "error": str(exc)}
+
     BATCH = ("guard", "waf", "lists", "xmlrpc_off", "login_limit", "browser_ttl", "rate_kb", "err_page", "maint", "sec_headers", "hide_origin")
 
     def batch(self, raw, actor):
@@ -622,6 +663,7 @@ class Panel:
             self.s.run("INSERT OR IGNORE INTO gone SELECT ?, id FROM nodes", domain)
             self.graphs.forget(domain)
             self.certs.note(domain, "")
+            self.s.set("ways", json.dumps({d: w for d, w in self.ways().items() if d != domain}))
             self.s.bump()
             self.s.event(actor, f"删除域名 {domain}")
         self.cf.drop(domain)
@@ -822,6 +864,8 @@ class Panel:
             self.s.run("DELETE FROM nodes WHERE id=?", node_id)
             self.s.run("DELETE FROM quality WHERE node=?", node_id)
             self.s.run("DELETE FROM gone WHERE node=?", node_id)
+            left = {d: {**w, "nodes": [i for i in w["nodes"] if i != node_id]} for d, w in self.ways().items()}
+            self.s.set("ways", json.dumps({d: w for d, w in left.items() if w["nodes"] or w["mode"] != "pick"}))
             if self.s.one("SELECT count(*) n FROM nodes")["n"] < 2:
                 self.s.run("DELETE FROM certs")
             self.s.bump()
@@ -1231,7 +1275,7 @@ class Panel:
         nodes, conf, rule = self.nodes_view(), self.guard(), self.rules()[0]["plan"]
         ips = {n["ip"] for n in nodes}
         per = {r["domain"]: r for r in self.s.all(f"SELECT domain, {cols} FROM traffic WHERE ts>=? GROUP BY domain", start)}
-        sites, own = [], self.certs.own()
+        sites, own, ways = [], self.certs.own(), self.ways()
         for s in self.s.sites():
             d = s["domain"]
             found = self.dns.result.get(d)
@@ -1240,12 +1284,13 @@ class Panel:
             certs = [n["certs"][d]["expires"] for n in nodes if n["joined"] and d in n["certs"]]
             sites.append({**{k: s[k] for k in SITE_FIELDS}, "enabled": bool(s["enabled"]), "buffering": bool(s["buffering"]),
                           "dns": dns, "dns_ips": found or [],
-                          "plan": rules.plan(d, found, nodes, rule) if s["enabled"] and found is not None else None, "cert_expires": min(certs) if certs else None,
+                          "way": ways.get(d) or rules.AUTO,
+                          "plan": rules.plan(d, found, nodes, rule, ways.get(d) or rules.AUTO) if s["enabled"] and found is not None else None, "cert_expires": min(certs) if certs else None,
                           "cert_error": None if d in own else next((n["cert_errors"][d] for n in nodes if d in n["cert_errors"]), None), "cert_own": d in own,
                           "cert_start": next((n["certs"][d].get("start") for n in nodes if d in n["certs"]), 0),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
-        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "failover": self.cf.active(), "visits": self.visits.view, "health": self.health.result,
+        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "failover": self.cf.active(), "can_dns": bool(self.s.get("cf_token")), "visits": self.visits.view, "health": self.health.result,
                 "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
@@ -1623,6 +1668,12 @@ class Handler(BaseHTTPRequestHandler):
                 p.save_site(data, actor, domain)
             case ("DELETE", "sites", domain):
                 p.delete_site(domain, actor)
+            case ("GET", "sites", domain, "way"):
+                return self.send(200, p.way_view(domain))
+            case ("PUT", "sites", domain, "way"):
+                return self.send(200, p.way_save(domain, data, actor))
+            case ("POST", "sites", domain, "dns"):
+                return self.send(200, p.point(domain, actor))
             case ("POST", "sites", domain, "purge"):
                 p.purge(domain, actor)
             case ("GET", "sites", domain, "logs"):

@@ -229,7 +229,7 @@ function certTag(x, t) {
   if (days < 0) return tag('bad', 'warn', '证书已过期');
   return certLate(x.cert_own, x.cert_start, x.cert_expires, t) ? tag(x.cert_own && days > 7 ? 'warn' : 'bad', 'warn', `证书剩 ${days} 天`) : tag('good', 'lock', 'HTTPS 正常');
 }
-const siteTags = (x, t) => h('div', { class: 'tags' }, x.enabled ? tag(...DNS[x.dns]) : tag('', 'x', '已停用'), x.enabled && x.options.maint && tag('warn', 'wait', '维护中'), originTag(x), certTag(x, t));
+const siteTags = (x, t) => h('div', { class: 'tags' }, x.enabled ? tag(...DNS[x.dns]) : tag('', 'x', '已停用'), x.enabled && x.options.maint && tag('warn', 'wait', '维护中'), originTag(x), certTag(x, t), x.way.mode !== 'auto' && tag('', 'server', WAY[x.way.mode][0]));
 function problems(d) {
   const out = [];
   if (!d.nodes.length) return out;
@@ -293,7 +293,8 @@ function versionBox(n, d) {
 const ISP = { telecom: '电信', unicom: '联通', mobile: '移动' };
 const ROLE = { active: ['good', 'ok', '主力'], backup: ['', 'server', '备用'], new: ['warn', 'wait', '观察期'], off: ['bad', 'x', '暂不使用'] };
 const changes = d => d.sites.filter(x => x.plan?.status === 'change' && x.dns !== 'none' && x.dns !== 'other').map(x =>
-  h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, h('a', { href: '#/site/' + x.domain, class: 'strong' }, '查看原因')));
+  h('span', {}, h('b', {}, x.domain), ` 建议调整 DNS：A 记录改为 `, h('b', { class: 'mono' }, x.plan.want.join('、')), `（现在是 ${x.dns_ips.join('、')}）。`, h('a', { href: '#/site/' + x.domain, class: 'strong' }, d.can_dns ? '去修改' : '查看原因')));
+const WAY = { auto: ['综合最快', '到大陆的速度和回源速度一起算，有更快的节点时会建议换'], near: ['离大陆最近', '只看大陆三网到节点的速度，不管回源多远。适合图片、下载这类大多能从缓存直接返回的网站'], pick: ['自己指定', '固定用你勾选的节点。它们都出问题时，才临时用别的'] };
 const nodeName = (d, ip) => d.nodes.find(n => n.ip === ip)?.name || ip;
 function alerts(d) {
   const all = [...problems(d).map(t => ['bad', t]), ...[...warnings(d), ...changes(d)].map(t => ['warn', t])];
@@ -379,11 +380,35 @@ function finder(key, list, text, filters, view) {
   paint();
   return [list.length > 2 && h('div', { class: 'finder' }, pills, box), grid];
 }
-function planCard(x) {
+// says what happened to the DNS records after a change of nodes
+const dnsSaid = (r, x) => toast(r.error ? `方案已保存。${r.error}` : r.changed ? '已修改 Cloudflare 解析，几分钟内生效' : x || '已保存', !!r.error);
+const pointBox = x => confirmBox('修改 Cloudflare 解析？', `${x.domain} 的 A 记录会改为 ${x.plan.want.join('、')}。修改前会先确认新节点能打开网站，打不开就不改。`, '修改', async () => {
+  const r = await api(`sites/${x.domain}/dns`, 'POST');
+  if (r.error) throw new Error(r.error);
+  dnsSaid(r, '解析已经是这样，不用修改');
+}, false);
+async function wayBox(x, d) {
+  const w = await api(`sites/${x.domain}/way`), name = ips => ips.map(ip => nodeName(d, ip)).join('、') || '没有可用的节点';
+  const list = h('div', { class: 'picks one sub' }, w.nodes_all.map(n => h('label', {}, h('input', { type: 'checkbox', 'data-pick': 'node', value: n.id, checked: w.nodes.includes(n.id) }), h('span', { class: 'wrap' }, n.name),
+    h('span', { class: 'small ' + (n.why ? 'badt' : 'muted') }, n.why || (n.auto == null ? '还没有测速结果' : `综合 ${n.auto} 分 · 到大陆 ${n.near} 分`) + (n.new ? ' · 观察期' : '')))));
+  const ways = h('div', { class: 'picks one', role: 'radiogroup', 'aria-label': '方案' }, Object.entries(WAY).map(([k, [title, text]]) => h('label', {}, h('input', { type: 'radio', name: 'mode', value: k, checked: w.mode === k, autofocus: w.mode === k }), h('span', { class: 'wrap' }, h('b', {}, title + (k === 'auto' ? '（推荐）' : '')), h('br'), h('span', { class: 'small muted' }, text)), w.want[k] && h('span', { class: 'tag' }, name(w.want[k])))));
+  const mode = () => ways.querySelector(':checked').value, tip = h('p', { class: 'small muted' }, `分数越低越快。勾选多台时，访客会随机分到其中一台。新节点测满 ${d.rule.mature} 小时前是观察期，前两种方案先不用它。`);
+  const paint = () => { list.hidden = tip.hidden = mode() !== 'pick'; };
+  ways.addEventListener('change', paint); paint();
+  const f = form([ways, list, tip, w.dns ? toggle('dns', true, '同时修改 Cloudflare 解析', '先确认新节点能打开网站再改，几分钟内生效') : h('p', { class: 'small muted' }, '保存后，按页面上的提示到 DNS 服务商修改 A 记录。在“防护规则 → 故障切换”填好 Cloudflare 令牌后，可以在这里直接修改。')], '保存', async v => {
+    const r = await api(`sites/${x.domain}/way`, 'PUT', { mode: mode(), nodes: mode() === 'pick' ? picked(list, 'node').map(Number) : [], dns: !!v.dns });
+    dl.close(); dnsSaid(r); render(true);
+  }, h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '取消'));
+  const dl = dialog('选择节点', h('p', { class: 'small muted' }, x.domain), f);
+}
+function planCard(x, d) {
   const p = x.plan;
   if (!p) return null;
-  const say = { ok: '现在的 DNS 符合分配规则，不用调整。', watch: `正在使用的节点还没测满 ${state.data.rule.mature} 小时，先保持不变。`, none: '现在没有可用的节点。', change: `请把 A 记录设为：${p.want.join('、')}` }[p.status];
-  return h('section', { class: 'card' }, h('h2', {}, '节点分配'), h('p', { class: 'small muted' }, say), h('br'),
+  const say = { ok: x.way.mode === 'pick' ? '现在的 DNS 和你指定的一样。' : '现在的 DNS 符合分配规则，不用调整。', watch: `正在使用的节点还没测满 ${state.data.rule.mature} 小时，先保持不变。`, none: '现在没有可用的节点。', change: `请把 A 记录设为：${p.want.join('、')}` }[p.status];
+  return h('section', { class: 'card plan' }, h('div', { class: 'row' }, h('h2', {}, '节点分配'), h('button', { class: 'btn', onclick: () => wayBox(x, d).catch(e => toast(e.message, true)) }, '选择节点')),
+    h('div', { class: 'row' }, h('span', { class: 'muted' }, '方案'), h('b', {}, WAY[x.way.mode][0])),
+    p.lost && h('p', { class: 'small badt' }, '你指定的节点现在都不能用，先用别的顶上。'), h('p', { class: 'small muted' }, say),
+    p.status === 'change' && !p.lost && d.can_dns && ['ok', 'partial'].includes(x.dns) && h('p', {}, h('button', { class: 'btn pri', onclick: () => pointBox(x) }, '修改 Cloudflare 解析')),
     p.rows.map(r => h('div', { class: 'row' }, h('span', {}, h('b', {}, r.name), r.why && h('span', { class: 'small muted' }, h('br'), r.why)),
       h('span', { class: 'actions' }, r.cost != null && h('span', { class: 'small muted' }, `${r.cost} 分`), tag(...ROLE[r.role])))));
 }
@@ -537,7 +562,7 @@ function siteHome(x, d) {
     x.options.dev_until > d.now && h('div', { class: 'note info' }, icon('wait'), h('span', {}, `开发模式已开启，${cn(x.options.dev_until, hm)} 自动结束。期间不使用缓存。`)),
     x.enabled && !pointed && x.dns !== 'unknown' && h('div', { class: 'note' }, icon('warn'), h('span', {}, ips.length ? `这个域名还没有指向你的节点。请在 DNS 服务商添加 A 记录：${ips.join('、')}（Cloudflare 请选“仅 DNS”）。切换后证书签发前会有几分钟打不开。` : '现在没有在线的节点。', h('a', { href: '#/help', class: 'strong' }, '看图文教程'))),
     h('div', { class: 'split' }, h('div', { class: 'stack' }, h('div', { class: 'grid g3s' }, a, b, c), trend(d)),
-      h('div', { class: 'stack' }, planCard(x), card('DNS 与证书', '',
+      h('div', { class: 'stack' }, planCard(x, d), card('DNS 与证书', '',
         h('div', { class: 'row' }, h('span', { class: 'muted' }, '当前解析到'), h('span', { class: 'mono right' }, x.dns_ips.join('、') || '—')),
         h('div', { class: 'row' }, h('span', { class: 'muted' }, '应指向'), h('span', { class: 'mono right' }, ips.join('、') || '—')),
         h('div', { class: 'row' }, h('span', { class: 'muted' }, '证书到期'), h('span', {}, x.cert_expires ? cn(x.cert_expires, ymd) + (x.cert_own ? '（自己上传）' : '（自动续期）') : '等待申请')),

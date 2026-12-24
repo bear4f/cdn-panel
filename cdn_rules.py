@@ -11,12 +11,28 @@ Rules, in order:
  4. The best node serves; a second one joins only when it is nearly as good. The rest are backups.
  5. A node already in use is kept unless another is clearly better, so DNS does not flap.
 The numbers come from the page; their defaults are in cdn_common.TUNE["plan"].
+The user can choose another way for a domain: "near" leaves the distance to the origin out of rule 3, "pick" names the
+nodes. Rule 1 holds for every way: when no chosen node works, the others step in as if nothing had been chosen.
 """
 import cdn_common as c
 
 RULE = c.tune()["plan"]
 CUT = {"n": 90, "unit": "%"}
 SPENT = "流量用到了设定值"
+WAYS = {"auto": "综合最快", "near": "离大陆最近", "pick": "自己指定"}
+AUTO = {"mode": "auto", "nodes": []}
+
+
+def clean_way(raw, known):
+    """What the user chose for one domain. `known`: ids of the nodes that exist."""
+    if not isinstance(raw, dict) or raw.get("mode") not in list(WAYS):
+        raise ValueError("请选择一种方案")
+    if raw["mode"] != "pick":
+        return {"mode": raw["mode"], "nodes": []}
+    ids = raw.get("nodes")
+    if not isinstance(ids, list) or not ids or not all(type(i) is int and i in known for i in ids):
+        raise ValueError("请至少选择一台节点")
+    return {"mode": "pick", "nodes": sorted(set(ids))}
 
 
 def quality(rows, now, rule=RULE):
@@ -120,8 +136,8 @@ def _choose(pool, used, rule):
     return [best] + near[:rule["active"] - 1]
 
 
-def plan(domain, dns_ips, nodes, rule=RULE):
-    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why}]}"""
+def plan(domain, dns_ips, nodes, rule=RULE, way=AUTO):
+    """-> {status: ok|change|watch|none, want: [ip], rows: [{id,name,ip,role,cost,why}], lost: none of the chosen nodes works}"""
     any_cert = any(domain in n["certs"] for n in nodes if n["online"])
     any_origin = any(origin_ok(n["health"][domain]) for n in nodes if n["online"] and domain in n["health"])
     ready, rows = [], []
@@ -139,21 +155,24 @@ def plan(domain, dns_ips, nodes, rule=RULE):
             n, item = max(spent, key=lambda x: (left(x[0]) > 0 and x[0]["ip"] in dns_ips, left(x[0]), -x[0]["id"]))
             item["why"] = SPENT + "，但没有别的节点可换，先继续用"
             ready.append((n, n.get("quality") or {}, item))
-    known = [q["origin"][domain] for _, q, _ in ready if domain in q.get("origin", {})]
+    known = [] if way["mode"] == "near" else [q["origin"][domain] for _, q, _ in ready if domain in q.get("origin", {})]
     for n, q, item in ready:
         if q.get("score") is not None:
             # a request is roughly two round trips in the health check, one on a warm connection
-            item["cost"] = q["score"] + (round((q["origin"][domain] - min(known)) / 2) if domain in q.get("origin", {}) else 0)
+            item["cost"] = q["score"] + (round((q["origin"][domain] - min(known)) / 2) if known and domain in q.get("origin", {}) else 0)
         # a machine whose pings never work has been here long enough too, it just has no score
         item["mature"] = q.get("hours", 0) >= rule["mature"] or (q.get("score") is None and q.get("seen", 0) >= rule["mature"])
         item["used"] = n["ip"] in dns_ips
     items, order = [i for _, _, i in ready], {"active": 0, "backup": 1, "new": 2, "off": 3}
-    done = lambda status, want: {"status": status, "want": want, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why")} for i in
+    chosen = [i for i in items if way["mode"] == "pick" and i["id"] in way["nodes"]]
+    done = lambda status, want: {"status": status, "want": want, "lost": way["mode"] == "pick" and not chosen, "rows": [{k: i[k] for k in ("id", "name", "ip", "role", "cost", "why")} for i in
                                  sorted(rows, key=lambda i: (order[i["role"]], i["cost"] if i["cost"] is not None else 9999, i["id"]))]}
     if not items:
         return done("none", [])
     used, watch = [i for i in items if i["used"]], False
-    if len(items) == 1:
+    if chosen:
+        want = sorted(chosen, key=lambda i: (i["cost"] if i["cost"] is not None else 9999, i["id"]))
+    elif len(items) == 1:
         want = items
     elif used and not all(i["mature"] for i in used):
         want, watch = used, True  # too early to judge the node in use

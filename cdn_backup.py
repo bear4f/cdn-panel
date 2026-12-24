@@ -19,6 +19,7 @@ import cdn_cf
 import cdn_common as c
 import cdn_lists
 import cdn_probe
+import cdn_rules
 import cdn_visits
 
 FORMAT, PACKED, OPEN = 1, 6 << 20, 40 << 20
@@ -28,7 +29,7 @@ SITE = ("domain", "origin_scheme", "origin_host", "origin_port", "cache_profile"
 NODE = ("id", "name", "region", "ip", "is_primary", "token_hash", "limit_gb", "probe_id", "cut", "created")
 CERT = ("domain", "fp", "fullchain", "privkey")
 OWN = (*CERT, "info", "created")
-KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "graphs", "cert_notes", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token", "who", "offsite")
+KEYS = ("lists", "guard", "guard_secret", "tune", "waf", "graphs", "cert_notes", "ways", "probe_url", "probe_kind", "probe_token", "probe_private", "cf", "cf_token", "who", "offsite")
 
 
 class Backup(threading.Thread):
@@ -164,7 +165,7 @@ class Backup(threading.Thread):
                 own.append({"domain": r["domain"], "fp": hashlib.sha256(got["fullchain"].encode()).hexdigest(), "fullchain": got["fullchain"], "privkey": got["privkey"],
                             "info": json.dumps({k: got[k] for k in ("names", "start", "expires", "issuer", "trusted", "why")}), "created": int(r.get("created") or time.time())})
         got = {k: str(v) for k, v in t["settings"].items() if k in KEYS}
-        for k in ("lists", "guard", "tune", "waf", "cf", "graphs", "cert_notes", "who", "offsite"):
+        for k in ("lists", "guard", "tune", "waf", "cf", "graphs", "cert_notes", "ways", "who", "offsite"):
             if got.get(k) and not isinstance(json.loads(got[k]), dict):
                 raise ValueError("备份里的设置不对")
         cdn_lists.clean_modes(json.loads(got.get("lists") or "{}"))
@@ -176,6 +177,8 @@ class Backup(threading.Thread):
             x["sites"] = [d for d in x["sites"] if d in names]
         got["graphs"] = json.dumps(charts, ensure_ascii=False)
         got["cert_notes"] = json.dumps({d: c.clean_words(v, 100, "备注") for d, v in json.loads(got.get("cert_notes") or "{}").items() if d in names}, ensure_ascii=False)
+        ids = {n["id"] for n in nodes}
+        got["ways"] = json.dumps({d: cdn_rules.clean_way(w, ids) for d, w in json.loads(got.get("ways") or "{}").items() if d in names})
         if got.get("who"):
             got["who"] = json.dumps(cdn_visits.clean(json.loads(got["who"])), ensure_ascii=False)
         if got.get("offsite"):  # the same recovery code goes on working after the move

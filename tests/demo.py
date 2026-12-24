@@ -100,6 +100,7 @@ def cloud(token, method, path, body=None):
 p.cf.call, p.cf.reach = cloud, lambda ip, domain: ip != "192.0.2.2"
 s.set("cf_token", "demo-" * 8); s.set("cf", json.dumps({"on": True, "sites": ["app.example.com", "shop.example.com"]}))
 s.set("cf_state", json.dumps({"app.example.com": {"times": [now - 5400], "moved": {"at": now - 5400, "from": [{"content": "192.0.2.2", "ttl": 1, "proxied": False}], "to": ["192.0.2.1"], "why": "东京 1 离线"}}}))
+s.set("ways", json.dumps({"img.example.com": {"mode": "near", "nodes": []}, "app.example.com": {"mode": "pick", "nodes": [1, 3]}}))
 # certificates: two renewed by themselves, one that cannot be had, one uploaded by hand that ends soon and has not reached every node
 p.save_site(dict(domain="img.example.com", origin_host="198.51.100.6", origin_port=80, cache_profile="static"), "管理员")
 auto = {x: dict(fp="x", start=now - 10 * 86400, expires=now + 80 * 86400, issuer="Let's Encrypt R12", names=[x]) for x in ("shop.example.com", "app.example.com")}

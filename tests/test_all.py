@@ -988,6 +988,7 @@ class Test(unittest.TestCase):
         self.store.run("INSERT INTO certs VALUES('a.example.com',?,?,?)", *pem.values())
         self.store.set("cf_token", "t" * 40); self.store.set("cf", json.dumps({"on": True, "sites": ["a.example.com", "b.example.com"]})); self.store.set("totp", "SECRET"); self.store.set("probe_url", "http://10.0.0.1"); self.store.set("probe_private", 1)
         self.panel.rules_save({"values": {"ban": {"scans": 9}}}, "t"); self.panel.guard_save({"day_gb": 7, "allow": ["203.0.113.0/24"]}, "t")
+        mine = {"mode": "pick", "nodes": [self.store.one("SELECT id FROM nodes WHERE ip='192.0.2.2'")["id"]]}; self.panel.way_save("b.example.com", mine, "t")
         self.assertEqual(self.req("POST", "/api/backup", {}, ck)[0], 200)
         r = self.req("GET", "/api/backup", cookie=ck)[1]; name = r["files"][0]["name"]; self.assertEqual(r["error"], "")
         f = TMP / "backups" / name
@@ -999,12 +1000,13 @@ class Test(unittest.TestCase):
         text = B.gzip.decompress(data).decode(); raw = json.loads(text)
         for word in ("SECRET", self.store.get("password")): self.assertNotIn(word, text)
         # changed since: a removed, c added, another cache number, node joined again
+        self.panel.way_save("b.example.com", {"mode": "near"}, "t")
         self.panel.delete_site("a.example.com", "t"); self.panel.save_site({**SITE, "domain": "c.example.com"}, "t"); self.panel.purge("b.example.com", "t"); self.panel.rules_save({"values": {"ban": {"scans": 20}}}, "t")
         self.store.run("UPDATE nodes SET token_hash=?, last_seen=5 WHERE ip='192.0.2.1'", "c" * 64); v = int(self.store.get("version"))
         up = {"data": P.base64.b64encode(data).decode(), **pw}
         self.assertEqual(self.req("POST", "/api/backup/restore", {**up, "password": "x"}, ck)[0], 403)
         s, r, _ = self.req("POST", "/api/backup/restore", up, ck)
-        self.assertEqual((s, r.get("sites"), r.get("nodes"), r.get("cf")), (200, 2, 2, True), r)
+        self.assertEqual((s, r.get("sites"), r.get("nodes"), r.get("cf")), (200, 2, 2, True), r); self.assertEqual(self.panel.ways(), {"b.example.com": mine})
         self.assertEqual([(x["domain"], x["cache_version"], x["options"]["login_limit"]) for x in self.store.sites()], [("a.example.com", 1, 5), ("b.example.com", 2, 5)])
         n = self.store.one("SELECT * FROM nodes WHERE ip='192.0.2.1'"); self.assertEqual((n["token_hash"], n["last_seen"], n["is_primary"]), ("c" * 64, 5, 1))
         self.assertEqual((self.store.get("totp"), self.store.get("probe_private"), self.panel.cf.conf()["on"], self.panel.cf.conf()["sites"]), ("SECRET", "0", False, ["a.example.com", "b.example.com"]))
@@ -1107,6 +1109,79 @@ class Test(unittest.TestCase):
         clock[0] += 90000; f.call = refuse; run(6); self.assertIn("连不上", f.notes[d])
         self.assertEqual(self.req("DELETE", "/api/cf", {}, ck)[0], 200); self.assertEqual((self.store.get("cf_token"), f.conf()["on"]), ("", False))
         self.panel.delete_site(d, "t"); f.round()
+
+    def test_node_choice_rules(self):
+        R = P.rules
+        def node(i, score, origin, **over): return {"id": i, "name": f"n{i}", "ip": f"ip{i}", "joined": True, "online": True, "error": None, "stats": {"nginx": True}, "certs": {"a.com": {}}, "health": {"a.com": {"code": 200}},
+            "month": {"rx": 0, "tx": 0}, "limit_gb": 0, "quality": {"score": score, "hours": 72, "seen": 72, "origin": {"a.com": origin}, "isp": {}}, **over}
+        ns = [node(1, 60, 900), node(2, 150, 100), node(3, 170, 120)]
+        go = lambda dns, way, ns=ns: (lambda p: (p["status"], p["want"], p["lost"]))(R.plan("a.com", dns, ns, way=way))
+        near, pick = {"mode": "near", "nodes": []}, lambda *ids: {"mode": "pick", "nodes": list(ids)}
+        # with the way to the origin counted n2 wins, without it n1
+        self.assertEqual(R.plan("a.com", ["ip2"], ns), R.plan("a.com", ["ip2"], ns, way=R.AUTO)); self.assertIn("ip2", go([], R.AUTO)[1]); self.assertNotIn("ip1", go([], R.AUTO)[1])
+        self.assertEqual(go([], near), ("change", ["ip1"], False)); self.assertEqual(go(["ip1"], near)[0], "ok")
+        # chosen by hand: exactly these, also a slow or a new one, more than the rules would take
+        self.assertEqual(go(["ip2"], pick(3)), ("change", ["ip3"], False)); self.assertEqual(go(["ip3"], pick(3)), ("ok", ["ip3"], False))
+        self.assertEqual(set(go(["ip2"], pick(1, 2, 3))[1]), {"ip1", "ip2", "ip3"})
+        young = [*ns[:2], node(3, 170, 120, quality={"score": 170, "hours": 1, "origin": {}, "isp": {}})]; self.assertEqual(go(["ip2"], pick(3), young)[1], ["ip3"])
+        # a chosen one breaks: the other chosen one; all of them: whatever works, and it says so
+        down = [ns[0], ns[1], node(3, 170, 120, online=False)]
+        self.assertEqual(go(["ip3"], pick(1, 3), down), ("change", ["ip1"], False)); _, want, lost = go(["ip3"], pick(3), down); self.assertTrue(lost and want and "ip3" not in want)
+        self.assertEqual(go([], pick(1), [node(1, 60, 9, online=False)]), ("none", [], True))
+        for bad in (None, {}, {"mode": "x"}, {"mode": "pick"}, {"mode": "pick", "nodes": []}, {"mode": "pick", "nodes": [9]}, {"mode": "pick", "nodes": [True]}, {"mode": "pick", "nodes": "1"}, {"mode": ["auto"]}):
+            with self.assertRaises(ValueError, msg=bad): R.clean_way(bad, {1, 2})
+        self.assertEqual(R.clean_way({"mode": "pick", "nodes": [2, 1, 2]}, {1, 2}), pick(1, 2)); self.assertEqual(R.clean_way({"mode": "near", "nodes": [7]}, {1}), near)
+
+    def test_node_choice(self):
+        F, f, ck, d = P.cdn_cf, self.panel.cf, self.login(), "a.example.com"
+        A1, B1, C1 = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+        self.panel.save_site({**SITE, "domain": d}, "t")
+        for name, ip in (("sg", A1), ("de", B1), ("us", C1)): self.panel.add_node({"name": name, "ip": ip}, "t")
+        ids, dns, calls, open_, off = {n["ip"]: n["id"] for n in self.panel.nodes_view()}, {}, [], {A1, B1, C1}, set()
+        def put(*ips): dns.clear(); dns.update({f"{i:032x}": {"id": f"{i:032x}", "type": "A", "name": d, "content": ip, "ttl": 300, "proxied": False} for i, ip in enumerate(ips, 1)}); self.panel.dns.result = {d: sorted(ips)}
+        def api(token, method, path, body=None):
+            calls.append(method)
+            if path.startswith("zones?"): return {"result": [{"name": "example.com", "id": "f" * 32}]}
+            rest = path.partition("/dns_records")[2]
+            if method == "GET": return {"result": [dict(r) for r in dns.values()]}
+            if method == "PATCH": dns[rest[1:]].update(body)
+            if method == "DELETE": del dns[rest[1:]]
+            if method == "POST": i = f"{len(calls) + 99:032x}"; dns[i] = {"id": i, **body}
+            return {"success": True}
+        view = self.panel.nodes_view
+        def nodes():
+            out = view()
+            for n in out: n.update(joined=True, online=n["ip"] not in off, certs={d: {"expires": 2e9}}, stats={"nginx": True}, health={d: {"code": 200}})
+            return out
+        self.panel.nodes_view = nodes; f.call, f.reach = api, lambda ip, domain: ip in open_
+        ips = lambda: sorted(r["content"] for r in dns.values())
+        way = lambda mode, *ip, **more: self.req("PUT", f"/api/sites/{d}/way", {"mode": mode, "nodes": [ids[i] for i in ip], **more}, ck)
+        seen = lambda: self.req("GET", "/api/overview", cookie=ck)[1]
+        put(A1); version = self.store.get("version")
+        # no token: saved, the records are left to the user; nodes are not told
+        self.assertEqual(way("pick", B1)[:2], (200, {"changed": False, "error": ""})); s = seen(); self.assertEqual((s["can_dns"], s["sites"][0]["way"], s["sites"][0]["plan"]["want"]), (False, {"mode": "pick", "nodes": [ids[B1]]}, [B1]))
+        self.assertEqual((self.store.get("version"), calls), (version, [])); self.assertIn("令牌", way("pick", B1, dns=True)[1]["error"])
+        self.store.set("cf_token", "t" * 40); self.assertTrue(seen()["can_dns"])
+        # a node that does not open the site is never used; then it is, with the settings of the old record kept
+        open_.discard(B1); self.assertIn("打不开", way("pick", B1, dns=True)[1]["error"]); self.assertEqual(ips(), [A1])
+        open_.add(B1); self.assertEqual(way("pick", B1, dns=True)[1], {"changed": True, "error": ""}); self.assertEqual((ips(), {(r["ttl"], r["proxied"]) for r in dns.values()}), ([B1], {(300, False)}))
+        self.assertEqual(self.req("POST", f"/api/sites/{d}/dns", {}, ck)[1], {"changed": False, "error": ""})
+        way("pick", A1, C1, dns=True); self.assertEqual(ips(), [A1, C1]); way("pick", C1, dns=True); self.assertEqual((ips(), len(dns)), ([C1], 1))
+        # records of somebody else, none at all, a stopped domain, broken nodes: hands off
+        put("203.0.113.5"); self.assertIn("别的服务器", way("pick", A1, dns=True)[1]["error"]); self.assertEqual(ips(), ["203.0.113.5"])
+        put(); self.assertIn("没有这个域名", way("pick", A1, dns=True)[1]["error"]); self.assertEqual(ips(), [])
+        put(C1); off.add(A1); self.assertIn("都不能用", way("pick", A1, dns=True)[1]["error"]); self.assertEqual(ips(), [C1]); off.clear()
+        self.panel.save_site({**SITE, "domain": d, "enabled": False}, "t", d); self.assertIn("停用", way("pick", A1, dns=True)[1]["error"]); self.panel.save_site({**SITE, "domain": d, "enabled": True}, "t", d)
+        # an automatic move is forgotten once the user decides
+        self.store.set("cf_state", json.dumps({d: {"times": [], "moved": {"at": 1, "from": [], "to": [C1], "why": "x"}}})); way("pick", C1, dns=True); self.assertFalse((f.state().get(d) or {}).get("moved"))
+        # failover goes to another chosen node first
+        way("pick", B1, C1); self.assertEqual(P.rules.plan(d, [C1], [n for n in nodes() if n["ip"] != C1], way=self.panel.way(d))["want"], [B1])
+        for bad in ({}, {"mode": "pick", "nodes": []}, {"mode": "pick", "nodes": [99]}): self.assertEqual(self.req("PUT", f"/api/sites/{d}/way", bad, ck)[0], 400, bad)
+        self.assertEqual(self.req("GET", "/api/sites/zz.com/way", cookie=ck)[0], 404); self.assertEqual(self.req("PUT", f"/api/sites/{d}/way", {"mode": "near"})[0], 401)
+        got = self.req("GET", f"/api/sites/{d}/way", cookie=ck)[1]; self.assertEqual((got["mode"], len(got["nodes_all"]), set(got["want"])), ("pick", 3, {"auto", "near"})); self.assertNotIn("t" * 40, json.dumps(got))
+        # a deleted node leaves the choice, the last one ends it; a deleted domain leaves nothing
+        self.panel.delete_node(ids[C1], "t"); self.assertEqual(self.panel.way(d)["nodes"], [ids[B1]]); self.panel.delete_node(ids[B1], "t"); self.assertEqual(self.panel.way(d), P.rules.AUTO)
+        way("near"); self.assertEqual(self.panel.way(d)["mode"], "near"); self.panel.delete_site(d, "t"); self.assertEqual(self.panel.ways(), {})
 
     def test_failover_new_sites(self):
         F, f, ck, asked = P.cdn_cf, self.panel.cf, self.login(), []
