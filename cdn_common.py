@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.8.0"  # same as the VERSION file
+VERSION = "1.8.1"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}

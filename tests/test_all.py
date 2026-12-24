@@ -1105,6 +1105,30 @@ class Test(unittest.TestCase):
         self.assertEqual(self.req("DELETE", "/api/cf", {}, ck)[0], 200); self.assertEqual((self.store.get("cf_token"), f.conf()["on"]), ("", False))
         self.panel.delete_site(d, "t"); f.round()
 
+    def test_failover_new_sites(self):
+        F, f, ck, asked = P.cdn_cf, self.panel.cf, self.login(), []
+        new = lambda name, **more: self.req("POST", "/api/sites", {**SITE, "domain": name, **more}, ck)
+        f.call = lambda token, method, path, body=None: asked.append(path) or {"result": [{"name": "example.com", "id": "f" * 32}]}
+        # switched off: the question is not asked, and an answer sent anyway changes nothing
+        self.assertFalse(self.req("GET", "/api/overview", cookie=ck)[1]["failover"])
+        self.assertEqual(new("a.example.com", failover=True)[0], 200); self.assertEqual((f.conf()["sites"], asked), ([], []))
+        self.assertEqual(self.req("PUT", "/api/cf", {"token": "t" * 40, "on": True, "sites": ["a.example.com"]}, ck)[0], 200)
+        self.assertTrue(self.req("GET", "/api/overview", cookie=ck)[1]["failover"])
+        # yes, no, and a domain that the token cannot manage
+        self.assertEqual(new("b.example.com", failover=True)[1]["failover"], ""); self.assertNotIn("failover", new("c.example.com", failover=False)[1]); new("d.example.com")
+        self.assertIn("管不到", new("e.example.net", failover=True)[1]["failover"])
+        self.assertEqual(f.conf()["sites"], ["a.example.com", "b.example.com", "e.example.net"]); self.assertEqual((f.conf()["on"], f.conf()["wait"]), (True, 3))
+        # refused domains are not taken in, editing does not ask again
+        self.assertEqual(new("b.example.com", failover=True)[0], 409); self.assertEqual(new("x y", failover=True)[0], 400)
+        self.assertEqual(self.req("PUT", "/api/sites/c.example.com", {**SITE, "failover": True}, ck)[0], 200); self.assertEqual(len(f.conf()["sites"]), 3)
+        # Cloudflare out of reach: still taken in, with the reason
+        def refuse(*a, **k): raise F.CfError("连不上 Cloudflare 的接口")
+        f.call, f.zones = refuse, (0, []); self.assertIn("连不上", new("g.example.com", failover=True)[1]["failover"]); self.assertIn("g.example.com", f.conf()["sites"])
+        # adding does not wait for a round that is busy asking Cloudflare
+        with f.lock: self.assertEqual(new("h.example.com", failover=True)[0], 200)
+        # deleted and added again: not looked after without a new yes
+        self.assertEqual(self.req("DELETE", "/api/sites/b.example.com", {}, ck)[0], 200); self.assertNotIn("b.example.com", f.conf()["sites"]); new("b.example.com"); self.assertNotIn("b.example.com", f.conf()["sites"])
+
     def test_sites(self):
         ck = self.login()
         self.panel.add_node({"name": "sg", "ip": "192.0.2.1"}, "t")

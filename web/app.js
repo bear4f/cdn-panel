@@ -426,7 +426,8 @@ function siteFields(x = {}) {
     toggle('buffering', x.buffering ?? true, '响应缓冲', '普通网站开启；需要实时推送的应用关闭')];
 }
 function addSite(d, domain) {
-  const f = form(siteFields(), '添加域名', async v => { const r = v.domain.trim().toLowerCase(); await api('sites', 'POST', v); dl.close(); toast('已添加，正在同步到节点'); location.hash = '#/site/' + r; },
+  const ask = d.failover && toggle('failover', true, '加入故障切换', '节点出问题时，自动把这个域名换到正常的节点。只对 Cloudflare 里的域名有用');
+  const f = form([...siteFields(), ask], '添加域名', async v => { const r = v.domain.trim().toLowerCase(), got = await api('sites', 'POST', v); dl.close(); toast(got?.failover ? `已添加，但故障切换暂时管不了它：${got.failover}` : '已添加，正在同步到节点', !!got?.failover); location.hash = '#/site/' + r; },
     h('button', { class: 'btn', type: 'button', onclick: () => dl.close() }, '取消'));
   const dl = dialog('添加域名', h('p', { class: 'small muted' }, '添加后把域名的 DNS 记录指向节点 IP，HTTPS 证书会自动申请，通常需要几分钟。不需要 TXT 记录。', h('a', { href: '#/help', class: 'strong', onclick: () => dl.close() }, '看图文教程')), h('br'), f);
   if (domain) f.elements.domain.value = domain;
@@ -434,16 +435,22 @@ function addSite(d, domain) {
 // the same change for several sites at once
 const picks = (name, rows, on) => h('div', { class: 'picks' }, rows.map(([v, more]) => h('label', {}, h('input', { type: 'checkbox', 'data-pick': name, value: v, checked: on(v) }), h('span', { class: 'wrap' }, v), more)));
 const picked = (box, name) => [...box.querySelectorAll(`[data-pick=${name}]:checked`)].map(i => i.value);
+// "select all" for a list of picks, with a count beside it
+function pickAll(list) {
+  const every = [...list.querySelectorAll('input')], sum = h('span', { class: 'small muted' });
+  const all = h('input', { type: 'checkbox', onchange: () => { for (const i of every) i.checked = all.checked; paint(); } });
+  const paint = () => { const n = every.filter(i => i.checked).length; all.checked = n > 0 && n === every.length; all.indeterminate = n > 0 && !all.checked; sum.textContent = `已选 ${n} 个`; };
+  list.addEventListener('change', paint); paint();
+  return [h('label', { class: 'pickall' }, all, '全选'), sum];
+}
 function batchBox(d) {
-  const same = { '': '不改' }, yes = { ...same, true: '开启', false: '关闭' }, list = picks('site', d.sites.map(x => [x.domain]), () => false), all = h('input', { type: 'checkbox', onchange: () => { for (const i of list.querySelectorAll('input')) i.checked = all.checked; paint(); } }), sum = h('span', { class: 'small muted' });
-  const paint = () => { const n = picked(list, 'site').length; all.checked = n === d.sites.length; all.indeterminate = n > 0 && !all.checked; sum.textContent = `已选 ${n} 个`; };
-  list.addEventListener('change', paint);
+  const same = { '': '不改' }, yes = { ...same, true: '开启', false: '关闭' }, list = picks('site', d.sites.map(x => [x.domain]), () => false);
   const run = async (body, done) => {
     const domains = picked(list, 'site');
     if (!domains.length) throw new Error('请先勾选域名');
     const r = await api('batch', 'POST', { domains, ...body }); dl.close(); toast(done(r.count)); render(true);
   };
-  const f = form([h('div', { class: 'row' }, h('label', { class: 'pickall' }, all, '全选'), sum), list,
+  const f = form([h('div', { class: 'row' }, pickAll(list)), list,
     h('h2', {}, '修改设置'), h('div', { class: 'two' }, field('防刷', select('guard', '', { ...same, ...GMODE })), field('WAF 防火墙', select('waf', '', { ...same, ...WMODE })),
       field('关闭 xmlrpc.php', select('xmlrpc_off', '', yes)), field('每分钟最多登录几次', select('login_limit', '', { ...same, n0: LOGIN[0], n3: LOGIN[3], n5: LOGIN[5], n10: LOGIN[10], n20: LOGIN[20] })),
       field('访客浏览器里保存多久', select('browser_ttl', '', { ...same, ...Object.fromEntries(Object.entries(TTL).map(([k, v]) => ['n' + k, v])) })), field('添加安全响应头', select('sec_headers', '', yes)), field('隐藏源站程序信息', select('hide_origin', '', yes)), field('使用恶意 IP 名单', select('lists', '', yes)), field('每个下载最快', select('rate_kb', '', { ...same, ...Object.fromEntries(Object.entries(RATE).map(([k, v]) => ['n' + k, v])) })), field('错误页', select('err_page', '', { ...same, ...EPAGE })), field('维护模式', select('maint', '', yes)))], '保存修改', async v => {
@@ -452,7 +459,7 @@ function batchBox(d) {
     if (!Object.keys(set).length) throw new Error('还没有选择要修改的内容');
     await run({ action: 'set', set }, n => n ? `已修改 ${n} 个域名，约半分钟内生效` : '这些域名已经是这样设置的');
   }, h('button', { class: 'btn lead', type: 'button', onclick: e => { const b = e.currentTarget, err = f.querySelector('.err'); b.disabled = true; err.textContent = ''; run({ action: 'purge' }, n => `正在清除 ${n} 个域名的缓存`).catch(x => { err.textContent = x.message; }).finally(() => { b.disabled = false; }); } }, icon('sync'), '清除缓存'));
-  const dl = dialog('批量操作', f); dl.classList.add('wide'); paint();
+  const dl = dialog('批量操作', f); dl.classList.add('wide');
 }
 function pageSites(d) {
   return [head('我的域名', '管理域名、源站和缓存规则', h('a', { class: 'btn', href: '#/help' }, icon('book'), '使用教程'), d.sites.length > 1 && h('button', { class: 'btn', onclick: () => batchBox(d) }, icon('list'), '批量操作'), h('button', { class: 'btn pri', onclick: () => addSite(d) }, icon('plus'), '添加域名')),
@@ -928,6 +935,7 @@ const GUARD_RULES = (v, conf) => { const a = v.auto, b = v.ban, f = v.flood, on 
 // moving a domain's DNS record away from a machine that stopped working, through the user's own Cloudflare token
 async function guardSwitch(_, d) {
   const g = await api('cf'), on = new Set(g.conf.sites), spots = Object.fromEntries(g.sites.map(x => [x, h('span', { class: 'small muted spot' })]));
+  const list = g.sites.length ? picks('site', g.sites.map(x => [x, spots[x]]), x => on.has(x)) : null;
   const say = (x, kind, text) => { spots[x].className = 'small spot ' + kind; spots[x].textContent = text; };
   const look = async () => {
     for (const x of g.sites) say(x, 'muted', '正在读取…');
@@ -938,7 +946,7 @@ async function guardSwitch(_, d) {
   const token = h('input', { name: 'token', type: 'password', autocomplete: 'off', spellcheck: false, placeholder: g.token_set ? '已保存，留空表示不改' : '粘贴 Cloudflare 令牌' });
   const f = form([card('Cloudflare 令牌', '只保存在面板服务器上，不会再显示出来', field('API 令牌', token), g.token_set && h('div', {}, h('button', { class: 'link danger', type: 'button', onclick: () => confirmBox('删除令牌？', '故障切换会停用，现有的 DNS 记录保持不变。', '删除', () => api('cf', 'DELETE')) }, '删除令牌'))),
     card('自动切换', '', toggle('on', g.conf.on, '开启自动切换', g.token_set ? '只修改下面勾选的域名' : '先保存令牌，再开启'),
-      h('div', {}, h('div', { class: 'row' }, h('b', {}, '哪些域名'), g.token_set && h('button', { class: 'link', type: 'button', onclick: look }, '重新读取')), g.sites.length ? picks('site', g.sites.map(x => [x, spots[x]]), x => on.has(x)) : h('p', { class: 'small muted' }, '还没有域名')),
+      h('div', {}, h('div', { class: 'row' }, h('b', {}, '哪些域名'), g.token_set && h('button', { class: 'link', type: 'button', onclick: look }, '重新读取')), list && h('div', { class: 'row lead' }, pickAll(list)), list || h('p', { class: 'small muted' }, '还没有域名')),
       field('节点出问题多久后切换（分钟）', h('input', { name: 'wait', type: 'number', min: 2, max: 60, required: true, value: g.conf.wait }), '太短会因为网络抖动误切换，建议 3 分钟以上'),
       toggle('back', g.conf.back, '恢复后自动切回', '原来的节点连续正常 15 分钟后，换回原来的解析'),
       toggle('spent', g.conf.spent, '流量用完也切换', '节点流量到上限或暂停服务时，换到其他节点'))], '保存', async v => {
@@ -948,7 +956,7 @@ async function guardSwitch(_, d) {
   const names = l => l.map(ip => nodeName(d, ip)).join('、'), moved = Object.entries(g.moved);
   return [...notes([g.error && `故障切换：${g.error}`, ...Object.entries(g.notes).map(([k, v]) => `${k}：${v}`)].filter(Boolean)), h('div', { class: 'split' }, f, h('div', { class: 'stack' },
     card('现在的状态', '', !g.conf.on ? tag('', 'x', '没有开启') : moved.length ? moved.map(([k, m]) => h('div', { class: 'moved' }, h('div', { class: 'row' }, h('b', { class: 'wrap' }, k), h('button', { class: 'link', type: 'button', onclick: () => confirmBox('现在切回？', `${k} 的解析换回 ${names(m.from)}。如果那台机器还打不开网站，不会切换。`, '切回', () => api('cf/back', 'POST', { domain: k }), false) }, '切回')),
-      h('p', { class: 'small muted' }, `${names(m.from)} → ${names(m.to)}，${ago(m.at, d.now)}。原因：${m.why}`))) : tag('good', 'ok', `正在看护 ${g.conf.sites.length} 个域名`)),
+      h('p', { class: 'small muted' }, `${names(m.from)} → ${names(m.to)}，${ago(m.at, d.now)}。原因：${m.why}`))) : g.conf.sites.length ? tag('good', 'ok', `正在看护 ${g.conf.sites.length} 个域名`) : tag('warn', 'warn', '还没有勾选域名')),
     card('怎么创建令牌', '', h('ol', { class: 'rules' }, [h('span', {}, '打开 ', h('a', { href: 'https://dash.cloudflare.com/profile/api-tokens', target: '_blank', rel: 'noopener noreferrer' }, 'Cloudflare 的 API 令牌页面'), '，点“创建令牌”。'), '选“编辑区域 DNS”模板。', '权限里再加一条：区域 · 区域 · 读取。', '“区域资源”只选要管理的域名。', '创建后复制令牌，粘贴到左边保存。'].map(t => h('li', {}, t)))),
     card('它会怎么做', '', h('ul', { class: 'tips' }, ['每 20 秒检查一次节点。面板自己也打不开网站时才切换，避免误判。', '只在你的节点之间切换。解析指向别处的域名不会动。', '灰云域名要等 DNS 缓存过期，访客才会换过去。TTL 设为自动或 1 分钟会快一些。', '同一个域名一天最多切换 6 次。', '面板服务器要一直开着，它停了就不会切换。'].map(t => h('li', {}, t))))))];
 }

@@ -18,7 +18,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bear4f/cdn-panel/main/instal
 
 ```
 自建 CDN 管理
-  面板  运行中  1.8.0  https://cdn.example.com
+  面板  运行中  1.8.1  https://cdn.example.com
   节点  这台机器不是节点
 
 面板
@@ -165,11 +165,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/bear4f/cdn-panel/main/instal
 
 ### 故障切换
 
-适用于 DNS 放在 Cloudflare 的域名，默认关闭。在“防护规则 → 故障切换”里粘贴 Cloudflare 的 API 令牌，勾选域名，再打开开关。页面上写了令牌怎么创建。
+适用于 DNS 放在 Cloudflare 的域名，默认关闭。在“防护规则 → 故障切换”里粘贴 Cloudflare 的 API 令牌，勾选域名（可以全选），再打开开关。页面上写了令牌怎么创建。
 
 - 令牌需要“区域 · DNS · 编辑”和“区域 · 区域 · 读取”两项权限，建议只授权要管理的域名。
 - 节点失联或打不开网站，并且面板自己也连不上它，持续几分钟后才切换。
 - 只会换成你自己的其他节点。解析指向别处的域名不会动。
+- 开启后，添加新域名时会问要不要一起加入，默认加入。
 - 同一个域名一天最多切换 6 次。恢复稳定后自动换回，也可以手动切回。
 - 面板服务器停机时不会切换。
 

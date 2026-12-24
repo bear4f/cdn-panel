@@ -618,6 +618,7 @@ class Panel:
             self.certs.note(domain, "")
             self.s.bump()
             self.s.event(actor, f"删除域名 {domain}")
+        self.cf.drop(domain)
 
     def purge(self, domain, actor):
         with LOCK:
@@ -1231,7 +1232,7 @@ class Panel:
                           "cert_start": next((n["certs"][d].get("start") for n in nodes if d in n["certs"]), 0),
                           "health": [{"node": n["name"], **n["health"][d]} for n in nodes if n["online"] and d in n["health"]],
                           "traffic": {k: v for k, v in per.get(d, empty).items() if k != "domain"}})
-        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "visits": self.visits.view, "health": self.health.result,
+        return {"now": now(), "version": c.VERSION, "step": step, "series": series, "nodes": nodes, "sites": sites, "rule": rule, "moved": self.cf.moved(), "failover": self.cf.active(), "visits": self.visits.view, "health": self.health.result,
                 "guard": {"on": conf["on"], "active": self.s.one("SELECT count(DISTINCT ip) n FROM bans WHERE until>?", now())["n"]},
                 "probe": {"on": bool(self.s.get("probe_url")), "at": self.probe.at, "error": self.probe.error, "kind": cdn_probe.KINDS.get(self.probe.saved()["kind"], "探针"),
                           "list": [{"id": p["id"], "name": p["name"]} for p in self.probe.nodes.values()]}}
@@ -1602,7 +1603,9 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "nodes", node_id, "update"):
                 return self.send(200, p.update_nodes(actor, int(node_id)))
             case ("POST", "sites"):
-                p.save_site(data, actor)
+                site = p.save_site(data, actor)
+                if data.get("failover") is True and p.cf.active():
+                    return self.send(200, {"ok": True, "failover": p.cf.join(site["domain"], actor)})
             case ("PUT", "sites", domain):
                 p.save_site(data, actor, domain)
             case ("DELETE", "sites", domain):

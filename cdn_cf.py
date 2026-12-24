@@ -70,6 +70,7 @@ class Failover(threading.Thread):
         super().__init__(daemon=True)
         self.p, self.s = panel, panel.s
         self.lock, self.wake, self.started = threading.Lock(), threading.Event(), time.time()
+        self.edit = threading.Lock()  # only around the stored settings; `lock` is also held while Cloudflare and the nodes are asked
         self.zones, self.since, self.notes, self.error = (0, []), {}, {}, ""
 
     # ---------- settings ----------
@@ -88,39 +89,69 @@ class Failover(threading.Thread):
 
     def save(self, raw, actor):
         with self.lock:
-            conf, token = self.conf(), str(raw.get("token") or "").strip()
-            for k in ("on", "back", "spent"):
-                if k in raw:
-                    conf[k] = c.clean_bool(raw[k])
-            if "wait" in raw:
-                conf["wait"] = c.clean_int(raw["wait"], 2, 60, "等待时间")
-            if "sites" in raw:
-                known = {s["domain"] for s in self.s.all("SELECT domain FROM sites")}
-                if not isinstance(raw["sites"], list) or not set(map(str, raw["sites"])) <= known:
-                    raise ValueError("选择的域名不对")
-                conf["sites"] = sorted(set(raw["sites"]))
+            token = str(raw.get("token") or "").strip()
             if token:
                 if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
                     raise ValueError("令牌格式不对，请完整复制，不要带空格")
                 self.zones = (0, [])
                 if not self.zone_list(token):
                     raise CfError("这个令牌看不到任何域名，请在 Cloudflare 里给它加上要管理的域名")
-            if conf["on"] and not (token or self.s.get("cf_token")):
-                raise ValueError("请先填写 Cloudflare 令牌")
-            if conf["on"] and not conf["sites"]:
-                raise ValueError("请至少选择一个域名")
-            if token:
-                self.s.set("cf_token", token)
-            self.s.set("cf", json.dumps(conf))
+            with self.edit:
+                self._save(raw, token)
             self.s.event(actor, "修改故障切换设置" + ("（更换令牌）" if token else ""))
             self.error, self.notes = "", {}
         self.wake.set()
+
+    def _save(self, raw, token):
+        conf = self.conf()
+        for k in ("on", "back", "spent"):
+            if k in raw:
+                conf[k] = c.clean_bool(raw[k])
+        if "wait" in raw:
+            conf["wait"] = c.clean_int(raw["wait"], 2, 60, "等待时间")
+        if "sites" in raw:
+            known = {s["domain"] for s in self.s.all("SELECT domain FROM sites")}
+            if not isinstance(raw["sites"], list) or not set(map(str, raw["sites"])) <= known:
+                raise ValueError("选择的域名不对")
+            conf["sites"] = sorted(set(raw["sites"]))
+        if conf["on"] and not (token or self.s.get("cf_token")):
+            raise ValueError("请先填写 Cloudflare 令牌")
+        if conf["on"] and not conf["sites"]:
+            raise ValueError("请至少选择一个域名")
+        if token:
+            self.s.set("cf_token", token)
+        self.s.set("cf", json.dumps(conf))
+
+    def active(self):
+        return bool(self.conf()["on"] and self.s.get("cf_token"))
+
+    def join(self, domain, actor):
+        """Look after a domain that was just added. Returns why that has no effect yet, if so."""
+        if not self.active():
+            raise ValueError("故障切换没有开启")
+        with self.edit:
+            conf = self.conf()
+            self.s.set("cf", json.dumps({**conf, "sites": sorted({*conf["sites"], domain})}))
+        self.s.event(actor, f"{domain} 加入故障切换")
+        try:
+            self.zone(self.s.get("cf_token"), domain)
+        except CfError as exc:
+            return str(exc)
+        return ""
+
+    def drop(self, domain):
+        """A deleted domain is not looked after again when somebody adds it anew."""
+        with self.edit:
+            conf = self.conf()
+            if domain in conf["sites"]:
+                self.s.set("cf", json.dumps({**conf, "sites": [d for d in conf["sites"] if d != domain]}))
 
     def off(self, actor):
         with self.lock:
             for k in ("cf_token", "cf_state"):
                 self.s.set(k, "")
-            self.s.set("cf", json.dumps({**self.conf(), "on": False}))
+            with self.edit:
+                self.s.set("cf", json.dumps({**self.conf(), "on": False}))
             self.zones, self.notes, self.error = (0, []), {}, ""
             self.s.event(actor, "删除 Cloudflare 令牌，停用故障切换")
 
