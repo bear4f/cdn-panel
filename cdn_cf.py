@@ -75,7 +75,7 @@ class Failover(threading.Thread):
         self.lock, self.wake, self.started = threading.Lock(), threading.Event(), time.time()
         self.edit = threading.Lock()  # only around the stored settings; `lock` is also held while Cloudflare and the nodes are asked
         self.zones, self.since, self.notes, self.error = (0, []), {}, {}, ""
-        self.advice = {}  # domain -> [advised addresses, time from which they count, why the last try failed]
+        self.advice = json.loads(self.s.get("cf_advice") or "{}")  # domain -> [advised addresses, time from which they count, why the last try failed]
 
     # ---------- settings ----------
     def conf(self):
@@ -100,9 +100,11 @@ class Failover(threading.Thread):
                 self.zones = (0, [])
                 if not self.zone_list(token):
                     raise CfError("这个令牌看不到任何域名，请在 Cloudflare 里给它加上要管理的域名")
+            was = self.conf()["follow"]
             with self.edit:
                 self._save(raw, token)
-            self.s.event(actor, "修改故障切换设置" + ("（更换令牌）" if token else ""))
+            new = self.conf()["follow"]
+            self.s.event(actor, "修改故障切换设置" + ("（更换令牌）" if token else "（开启自动换节点）" if new > was else "（关闭自动换节点）" if new < was else ""))
             self.error, self.notes = "", {}
         self.wake.set()
 
@@ -152,7 +154,8 @@ class Failover(threading.Thread):
 
     def off(self, actor):
         with self.lock:
-            for k in ("cf_token", "cf_state"):
+            self.advice = {}
+            for k in ("cf_token", "cf_state", "cf_advice"):
                 self.s.set(k, "")
             with self.edit:
                 self.s.set("cf", json.dumps({**self.conf(), "on": False}))
@@ -165,6 +168,18 @@ class Failover(threading.Thread):
         if not (conf["follow"] and self.active()):
             return {}
         return {d: int(max(x[1] + HOLD, (state.get(d) or {}).get("tuned", 0) + REST)) for d, x in list(self.advice.items()) if d in conf["sites"]}
+
+    def auto(self):
+        """The domains that follow the advice by themselves, and why that did not work the last time."""
+        conf = self.conf()
+        sites = conf["sites"] if conf["follow"] and self.active() else []
+        return {"on": bool(conf["follow"] and self.active()), "sites": sites, "failed": {d: x[2] for d, x in list(self.advice.items()) if x[2] and d in sites}}
+
+    def remember(self):
+        """The hours that advice has stood count on after the panel was restarted or updated."""
+        text = json.dumps(self.advice, sort_keys=True)
+        if text != (self.s.get("cf_advice") or "{}"):
+            self.s.set("cf_advice", text)
 
     def moved(self):
         return {d: {"at": m["at"], "from": sorted(r["content"] for r in m["from"]), "to": m["to"], "why": m["why"]}
@@ -227,6 +242,7 @@ class Failover(threading.Thread):
         conf, token = self.conf(), self.s.get("cf_token")
         if not (conf["on"] and token):
             self.since, self.advice = {}, {}
+            self.remember()
             return
         nodes, at, known = self.p.nodes_view(), time.time(), {}
         sites = {s["domain"] for s in self.s.all("SELECT domain FROM sites WHERE enabled=1")} & set(conf["sites"])
@@ -248,6 +264,8 @@ class Failover(threading.Thread):
             except CfError as exc:
                 self.notes[d] = str(exc)
         self.notes = {d: v for d, v in self.notes.items() if v and d in sites}
+        self.advice = {d: v for d, v in self.advice.items() if d in sites}
+        self.remember()
 
     def site(self, token, domain, nodes, conf, at):
         mine = {n["ip"]: n for n in nodes}

@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.11.0"  # same as the VERSION file
+VERSION = "1.12.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -162,7 +162,7 @@ TUNE = {
         "window": (72, 24, 168, "小时", "参考最近多久的测量", ""),
         "mature": (24, 1, 72, "小时", "新机器先观察", "建议包含一次晚高峰"),
         "active": (2, 1, 5, "台", "一个域名最多同时用", ""),
-        "join": (20, 0, 500, "毫秒", "差距多少以内可以一起用", ""),
+        "join": (20, 0, 500, "毫秒", "差距多少以内可以一起用", "只在新接入域名或换节点时用到。已经在用较快的节点，就不会为了多加一台差不多的而改"),
         "stay": (35, 0, 1000, "毫秒", "已在用的放宽到", "不能小于上一项，否则会来回切换"),
         "edge": (15, 0, 80, "%", "新节点要好多少才换（比例）", "两项都要达到，避免频繁切换"),
         "edge_ms": (10, 0, 500, "毫秒", "新节点要好多少才换（毫秒）", ""),

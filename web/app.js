@@ -297,7 +297,7 @@ function certTag(x, t) {
 }
 // only what is out of the ordinary gets a label; a domain without any is simply fine
 const oddTags = (x, t) => !x.enabled ? [] : [x.options.maint && tag('warn', 'wait', '维护中'), x.dns_wait ? tag('info', 'sync', '解析生效中') : x.dns !== 'ok' && tag(...DNS[x.dns]), ...[originTag(x), certTag(x, t)].filter(i => i && !i.classList.contains('good'))].filter(Boolean);
-const siteTags = (x, t) => { const odd = oddTags(x, t); return h('div', { class: 'tags' }, !x.enabled ? tag('', 'x', '已停用') : odd.length ? odd : tag('good', 'ok', '正常'), x.enabled && x.plan?.status === 'change' && tag('', 'server', '有换节点建议')); };
+const siteTags = (x, d) => { const odd = oddTags(x, d.now); return h('div', { class: 'tags' }, !x.enabled ? tag('', 'x', '已停用') : odd.length ? odd : tag('good', 'ok', '正常'), x.enabled && x.plan?.status === 'change' && tag('', 'server', byItself(x, d) ? '将自动换节点' : '有换节点建议')); };
 // one thing to look at: how bad it is, what it is, why, and what can be done about it
 const go = (text, href) => h('a', { class: 'btn sm', href }, text);
 const issue = (level, title, why, act, about) => ({ level, title, why, act, about });
@@ -365,8 +365,23 @@ function versionBox(n, d) {
 // which nodes each domain should use
 const ISP = { telecom: '电信', unicom: '联通', mobile: '移动' };
 const ROLE = { active: ['good', 'ok', '主力'], backup: ['', 'server', '备用'], new: ['warn', 'wait', '观察期'], off: ['bad', 'x', '暂不使用'] };
-const changes = d => d.sites.filter(x => x.plan?.status === 'change' && x.dns !== 'none' && x.dns !== 'other').map(x => { const off = x.plan.rows.some(r => r.role === 'off' && x.dns_ips.includes(r.ip)), names = l => l.map(ip => nodeName(d, ip)).join('、');
-  return issue(off ? 'warn' : 'tip', `${x.domain} 建议换到 ${names(x.plan.want)}`, `现在用的是 ${names(x.dns_ips)}。${d.due[x.domain] ? dueText(x, d) + '。' : off ? '' : '不处理也不影响使用。'}`, h('button', { class: 'btn sm', type: 'button', onclick: () => moveBox(x, d) }, '看原因并处理')); });
+const advised = d => d.sites.filter(x => x.plan?.status === 'change' && x.dns !== 'none' && x.dns !== 'other');
+// the panel changes the records itself, so there is nothing to do for the user
+const byItself = (x, d) => d.auto.sites.includes(x.domain) && !d.auto.failed[x.domain] && x.way.mode !== 'pick' && x.dns === 'ok' && !x.plan.rows.some(r => r.role === 'off' && x.dns_ips.includes(r.ip));
+const changes = d => advised(d).filter(x => !byItself(x, d)).map(x => { const off = x.plan.rows.some(r => r.role === 'off' && x.dns_ips.includes(r.ip)), names = l => l.map(ip => nodeName(d, ip)).join('、');
+  return issue(off ? 'warn' : 'tip', `${x.domain} 建议换到 ${names(x.plan.want)}`, `现在用的是 ${names(x.dns_ips)}。${d.auto.failed[x.domain] ? d.auto.failed[x.domain] + '，一小时后再试。' : off ? '' : '不处理也不影响使用。'}`, h('button', { class: 'btn sm', type: 'button', onclick: () => moveBox(x, d) }, '看原因并处理')); });
+// moving domains to faster nodes without asking each time
+function autoBox(d) {
+  if (!d.failover) return void (location.hash = '#/guard/switch');
+  confirmBox('让面板自动换节点？', `有明显更快的节点，并且持续 6 小时没变，面板就自己修改 Cloudflare 解析。改之前先确认新节点能打开网站，每个域名一天最多改一次，改了会写进操作记录。自己指定了节点的域名不动。`, '开启', async () => {
+    const g = await api('cf'); await api('cf', 'PUT', { follow: true, sites: [...new Set([...g.conf.sites, ...advised(d).filter(x => x.way.mode !== 'pick').map(x => x.domain)])] }); toast('已开启，以后不用手动换'); }, false);
+}
+function autoLine(d) {
+  const all = advised(d), wait = all.filter(x => byItself(x, d));
+  if (wait.length) return h('div', { class: 'autol' }, icon('sync'), h('span', { class: 'wrap' }, h('b', {}, '自动换节点'), wait.map(x => h('span', { class: 'small muted' }, `${x.domain} 换到 ${x.plan.want.map(ip => nodeName(d, ip)).join('、')}，${dueText(x, d) || '正在观察'}`))));
+  if (!d.auto.on && all.some(x => x.way.mode !== 'pick')) return h('div', { class: 'autol' }, icon('sync'), h('span', { class: 'wrap' }, h('b', {}, '不想每次手动换？'), h('span', { class: 'small muted' }, '可以让面板自己换到更快的节点')), h('button', { class: 'btn sm pri', type: 'button', onclick: () => autoBox(d) }, d.failover ? '自动换' : '去设置'));
+  return null;
+}
 const WAY = { auto: ['综合最快', '到大陆的速度和回源速度一起算，有更快的节点时会建议换'], near: ['离大陆最近', '只看大陆三网到节点的速度，不管回源多远。适合图片、下载这类大多能从缓存直接返回的网站'], pick: ['自己指定', '固定用你勾选的节点。它们都出问题时，才临时用别的'] };
 const nodeName = (d, ip) => d.nodes.find(n => n.ip === ip)?.name || ip;
 const LEVEL = { bad: ['x', '要尽快处理'], warn: ['warn', '建议处理'], tip: ['book', '可以更好'] };
@@ -388,7 +403,7 @@ function todoCard(d) {
     const r = d.health, all = [...now, ...r.at ? r.found : []].map((x, i) => [rank[x.level], i, x]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]), n = all.length, bad = all.some(x => x.level === 'bad');
     const more = n > few && h('button', { class: 'link', type: 'button', 'aria-expanded': String(!!state.open), onclick: () => { state.open = !state.open; paint(); } }, state.open ? '收起' : `展开全部 ${n} 项`);
     box.replaceChildren(h('div', { class: 'row todoh' }, h('h2', {}, '待处理', n > 0 && h('span', { class: 'badge' + (bad ? '' : ' calm') }, String(n))), h('span', { class: 'actions' }, r.at > 0 && h('span', { class: 'small muted' }, cn(r.at, hm) + ' 检查'), h('button', { class: 'link', type: 'button', onclick: run('check', {}, '已重新检查') }, '重新检查'))),
-      n ? h('ul', { class: 'found' }, all.slice(0, state.open ? n : few).map(x => issueRow(x.do ? { ...x, act: x.do.map(act) } : x, x.do && h('button', { class: 'link', type: 'button', onclick: () => hide(x) }, '忽略')))) : h('p', { class: 'allok' }, icon('ok'), r.at ? '没有需要处理的问题。改了设置会马上重新判断，访问日志每 15 分钟检查一次。' : '没有发现问题。面板刚启动，稍后会有完整的检查结果。'),
+      n ? h('ul', { class: 'found' }, all.slice(0, state.open ? n : few).map(x => issueRow(x.do ? { ...x, act: x.do.map(act) } : x, x.do && h('button', { class: 'link', type: 'button', onclick: () => hide(x) }, '忽略')))) : h('p', { class: 'allok' }, icon('ok'), r.at ? '没有需要处理的问题。改了设置会马上重新判断，访问日志每 15 分钟检查一次。' : '没有发现问题。面板刚启动，稍后会有完整的检查结果。'), autoLine(d) || '',
       h('div', { class: 'row foot0' }, more || h('span', { class: 'small muted' }, r.good.length ? `正常：${r.good.join('、')}` : ''), r.hidden > 0 && h('button', { class: 'link', type: 'button', onclick: run('restore', {}, '已恢复全部提醒') }, `已忽略 ${r.hidden} 项，恢复`)));
   };
   paint();
@@ -595,7 +610,7 @@ function batchBox(d) {
 }
 function siteCard(x, d) {
   const at = x.dns_ips.map(ip => d.nodes.find(n => n.ip === ip)?.name).filter(Boolean), to = '#/site/' + x.domain;
-  return h('section', { class: 'card lift scard' }, h('div', { class: 'row top' }, h('h2', { class: 'wrap' }, h('a', { href: to }, x.domain)), siteTags(x, d.now)),
+  return h('section', { class: 'card lift scard' }, h('div', { class: 'row top' }, h('h2', { class: 'wrap' }, h('a', { href: to }, x.domain)), siteTags(x, d)),
     h('p', { class: 'way small' }, icon('server'), h('span', { class: at.length ? 'cut strong' : 'cut muted' }, at.join('、') || '没有指向节点'), h('span', { class: 'arrow', 'aria-label': '到源站' }, '→'), h('span', { class: 'mono muted cut', title: `${x.origin_host}:${x.origin_port}` }, `${x.origin_host}:${x.origin_port}`)),
     h('div', { class: 'mini' }, h('div', {}, h('span', {}, '请求量'), h('b', {}, num(x.traffic.req))), h('div', {}, h('span', {}, '流量'), h('b', {}, bytes(x.traffic.bytes))), h('div', {}, h('span', {}, '命中率'), h('b', {}, x.traffic.req ? pct(x.traffic.hits, x.traffic.req) : '—'))),
     h('div', { class: 'cardfoot' }, h('span', { class: 'quick' }, [['stats', '访问分析'], ['logs', '日志'], ['cache', '缓存'], ['security', '安全']].map(([k, t]) => h('a', { href: `${to}/${k}`, 'aria-label': `${x.domain} ${t}` }, t))), h('a', { class: 'strong go', href: to, 'aria-label': `管理 ${x.domain}` }, '管理')));
@@ -653,7 +668,7 @@ const banIp = (x, ip, key) => confirmBox(key === 'ip_deny' ? '拉黑这个 IP？
   async () => { const now = (await api('overview?range=24h&domain=' + x.domain)).sites.find(i => i.domain === x.domain).options[key]; await api('sites/' + x.domain, 'PUT', { options: { [key]: [...now, ip] } }); toast('已保存，约半分钟内生效'); }, key === 'ip_deny');
 
 async function pageSite(d, x, tab) {
-  const top = [h('p', { class: 'backl' }, h('a', { href: '#/sites', class: 'small strong' }, '‹ 我的域名')), h('div', { class: 'head site' }, h('div', { class: 'who1' }, h('h1', { class: 'wrap' }, x.domain), siteTags(x, d.now)), h('div', { class: 'actions' }, h('a', { class: 'btn', href: 'https://' + x.domain, target: '_blank', rel: 'noopener noreferrer' }, icon('out'), '打开网站'), !tab && rangeSeg())),
+  const top = [h('p', { class: 'backl' }, h('a', { href: '#/sites', class: 'small strong' }, '‹ 我的域名')), h('div', { class: 'head site' }, h('div', { class: 'who1' }, h('h1', { class: 'wrap' }, x.domain), siteTags(x, d)), h('div', { class: 'actions' }, h('a', { class: 'btn', href: 'https://' + x.domain, target: '_blank', rel: 'noopener noreferrer' }, icon('out'), '打开网站'), !tab && rangeSeg())),
     h('nav', { class: 'tabs', 'aria-label': '域名设置' }, Object.entries(TABS).map(([k, name]) => h('a', { href: `#/site/${x.domain}${k && '/' + k}`, 'aria-current': k === tab ? 'page' : null }, name)))];
   const body = { stats: siteStats, speed: siteSpeed, logs: siteLogs, cache: siteCache, security: siteSecurity, rules: siteRules, pages: sitePages, origin: siteOrigin }[tab] || siteHome;
   return [...top, ...await body(x, d)];

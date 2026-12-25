@@ -10,7 +10,8 @@ Rules, in order:
     time that node needs to reach the site's origin: opening a page takes TRIPS round trips between
     the visitor and the node, but only one fetch from the origin.
  4. The best node serves; a second one joins only when it is nearly as good. The rest are backups.
- 5. A node already in use is kept unless another is clearly better, so DNS does not flap.
+ 5. A node already in use is kept unless another is clearly better, so DNS does not flap. A second one
+    joins a domain that is already served only when it is really faster than the one in use.
 The numbers come from the page; their defaults are in cdn_common.TUNE["plan"].
 The user can choose another way for a domain: "near" leaves the distance to the origin out of rule 3, "pick" names the
 nodes. Rule 1 holds for every way: when no chosen node works, the others step in as if nothing had been chosen.
@@ -143,7 +144,10 @@ def over_limit(node):
 def _choose(pool, used, rule):
     cost = lambda i: i["cost"] if i["cost"] is not None else 9999
     best = min(pool, key=lambda i: (cost(i) * (1 - rule["edge"] / 100) - rule["edge_ms"] if i["id"] in used else cost(i), i["id"]))
-    near = sorted((i for i in pool if i is not best and cost(i) - cost(best) <= rule["stay" if i["id"] in used else "join"]),
+    # one that is only about as good is no reason to change the records of a domain that already has a good one: a small wobble in the
+    # measurements would be enough to ask for it, and half of the visitors would get the slower one
+    worth = lambda i: i["id"] in used or best["id"] not in used or cost(best) - cost(i) > rule["edge_ms"]
+    near = sorted((i for i in pool if i is not best and worth(i) and cost(i) - cost(best) <= rule["stay" if i["id"] in used else "join"]),
                   key=lambda i: (i["id"] not in used, cost(i), i["id"]))
     return [best] + near[:rule["active"] - 1]
 

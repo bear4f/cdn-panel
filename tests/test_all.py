@@ -617,10 +617,13 @@ class Test(unittest.TestCase):
                      "health": {"a.com": {"code": 200, "ms": 9}}, "month": {"rx": 0, "tx": 0}, "limit_gb": 0, "quality": q.get(i), **over.get(f"n{i}", {})} for i in range(1, len(data) + 1)]
         def go(dns, ns): p = R.plan("a.com", dns, ns); return p["status"], p["want"]
         role = lambda dns, ns: {r["name"]: r["role"] for r in R.plan("a.com", dns, ns)["rows"]}
-        # far worse node stays a backup, near one joins, at most two
+        # far worse node stays a backup; at most two for a domain that is new here
         self.assertEqual(go(["ip1"], nodes(rows(1, 60), rows(2, 250))), ("ok", ["ip1"]))
-        self.assertEqual(go(["ip1"], nodes(rows(1, 60), rows(2, 60))), ("change", ["ip1", "ip2"]))
-        self.assertEqual(len(go(["ip1"], nodes(rows(1, 60), rows(2, 60), rows(3, 61)))[1]), 2)
+        self.assertEqual(go([], nodes(rows(1, 60), rows(2, 60), rows(3, 61))), ("change", ["ip1", "ip2"]))
+        # one that is just as good is no reason to touch a domain that has the best already, and two in use stay together
+        for ms in (60, 61, 75, 79, 81): self.assertEqual(go(["ip1"], nodes(rows(1, 60), rows(2, ms))), ("ok", ["ip1"]), ms)
+        self.assertEqual(go(["ip1", "ip2"], nodes(rows(1, 60), rows(2, 90))), ("ok", ["ip1", "ip2"]))
+        self.assertEqual(go(["ip1", "ip2"], nodes(rows(1, 60), rows(2, 99))), ("change", ["ip1"]))
         # clearly better replaces; slightly better does not
         self.assertEqual(go(["ip1"], nodes(rows(1, 200), rows(2, 60))), ("change", ["ip2"]))
         self.assertIn("ip1", go(["ip1"], nodes(rows(1, 200), rows(2, 175)))[1])
@@ -1264,10 +1267,15 @@ class Test(unittest.TestCase):
         off.add(A1); open_.discard(A1); run(.5); self.assertEqual(dns, [B1]); off.clear(); open_.add(A1); run(1); self.assertEqual(dns, [A1]); self.assertIn("tuned", f.state()[d])
         # the faster node does not open the site: nothing moves, it says so and asks again an hour later at the earliest
         score.update({A1: 300, B1: 60}); open_.discard(B1); run(26); self.assertEqual(dns, [A1]); self.assertIn("打不开", f.notes[d]); calls.clear(); run(3); self.assertLessEqual(len(calls), 8); self.assertIn("打不开", f.notes[d]); open_.add(B1); run(1.2); self.assertEqual((dns, f.notes), ([B1], {}))
+        # an update of the panel does not start the six hours again; a failed try is told to the page
+        score.update({A1: 60, B1: 300}); run(22); self.assertEqual(dns, [B1]); at = due()[d]; self.assertEqual((f.auto(), dns), ({"on": True, "sites": [d], "failed": {}}, [B1]))
+        g = self.panel.cf = F.Failover(self.panel); g.call, g.reach, g.started = f.call, f.reach, clock[0]; f = g; self.assertEqual(due()[d], at); open_.discard(A1); run(3)
+        self.assertEqual(dns, [B1]); self.assertIn("打不开", self.req("GET", "/api/overview", cookie=ck)[1]["auto"]["failed"][d]); open_.add(A1); score.update({A1: 300, B1: 60}); run(.2); self.assertEqual((f.auto()["failed"], self.store.get("cf_advice")), ({}, "{}"))
         # chosen by hand, records elsewhere, or switched off: hands off
         score.update({A1: 60, B1: 300}); ids = {n["ip"]: n["id"] for n in nodes()}; self.panel.way_save(d, {"mode": "pick", "nodes": [ids[B1]]}, "t"); run(40); self.assertEqual(dns, [B1])
         self.panel.way_save(d, {"mode": "auto"}, "t"); self.panel.dns.result = {d: ["203.0.113.5"]}; run(40); self.assertEqual(dns, [B1])
-        self.panel.dns.result = {d: [B1]}; put(follow=False); run(40); self.assertEqual(dns, [B1]); put(follow=True); run(7); self.assertEqual(dns, [A1])
+        self.panel.dns.result = {d: [B1]}; put(follow=False); run(40); self.assertEqual((dns, f.auto()), ([B1], {"on": False, "sites": [], "failed": {}})); put(follow=True); run(7); self.assertEqual(dns, [A1])
+        self.assertEqual([x["text"] for x in self.store.all("SELECT text FROM events WHERE text LIKE '%自动换节点%' ORDER BY id DESC LIMIT 2")], ["修改故障切换设置（开启自动换节点）", "修改故障切换设置（关闭自动换节点）"])
 
     def test_failover_new_sites(self):
         F, f, ck, asked = P.cdn_cf, self.panel.cf, self.login(), []
