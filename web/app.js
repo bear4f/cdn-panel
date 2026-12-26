@@ -730,15 +730,16 @@ function wpCard(x, w) {
   const old = w.old.length > 0 && (o.wp_page || w.wordpress) && h('p', { class: 'small badt' }, `${w.old.join('、')} 的节点程序要更新到 1.11.0 以上才有这个功能。`);
   const start = () => { const f = form([
       h('ul', { class: 'does small' }, ['文章、首页等网页放进节点缓存，访客不用等源站', '图片、样式和脚本一起缓存', '同一个 IP 每分钟最多尝试登录 5 次'].map(t => h('li', {}, t))),
-      field('网页缓存多久', select('ttl', '600', WPT), '到时间会重新读取。在后台保存文章后，约一分钟内自动更新'),
+      field('网页缓存多久', select('ttl', '600', WPT), '到时间后先给访客旧网页，同时在后台换新。在后台保存文章后，约一分钟内自动更新'),
       toggle('xml', o.xmlrpc_off, '同时关闭 xmlrpc.php', '常被用来猜密码。用 WordPress 手机 App 或 Jetpack 插件的不要关')], '开始加速', async v => {
       await put({ ...(['wordpress', 'static'].includes(x.cache_profile) ? {} : { cache_profile: 'wordpress' }), options: { wp_page: Number(v.ttl), ignore_query: false, login_limit: o.login_limit || 5, xmlrpc_off: v.xml } });
       dl.close(); toast('已开启，约半分钟内生效'); render(true); }), dl = dialog('WordPress 一键加速', f); };
-  const time = h('select', { 'aria-label': '网页缓存多久', onchange: async e => { try { await put({ options: { wp_page: Number(e.target.value) } }); toast('已保存，约半分钟内生效'); e.target.blur(); render(true); } catch (err) { toast(err.message, true); } } }, Object.entries(WPT).map(([k, v]) => h('option', { value: k, defaultSelected: k === String(o.wp_page) }, v)));
+  const time = h('select', { class: 'fit', 'aria-label': '网页缓存多久', onchange: async e => { try { await put({ options: { wp_page: Number(e.target.value) } }); toast('已保存，约半分钟内生效'); e.target.blur(); render(true); } catch (err) { toast(err.message, true); } } }, Object.entries(WPT).map(([k, v]) => h('option', { value: k, defaultSelected: k === String(o.wp_page) }, v)));
   const row = (name, text, act) => h('div', { class: 'row' }, h('span', {}, h('b', {}, name), h('br'), h('span', { class: 'small muted' }, text)), act);
   return card('WordPress 一键加速', '节点直接返回网页，不用每次等源站生成', ...o.wp_page ? [
     row('已开启', w.pages ? `近 24 小时 ${num(w.pages)} 次网页访问，${pct(w.hits, w.pages)} 由节点直接返回` : '还没有访问记录', h('button', { class: 'btn', onclick: () => confirmBox('关闭网页缓存？', '网页会改回每次读取源站，图片等静态文件不受影响。', '关闭', async () => { await put({ options: { wp_page: 0 } }); toast('已关闭，约半分钟内生效'); }, false) }, '关闭')),
-    row('网页缓存多久', '在后台保存文章后会自动更新', time)] : [
+    row('网页缓存多久', '到时间后先给访客旧网页，同时在后台换新', time),
+    row('保存文章或清除全部缓存后', '自动清除旧网页，再提前打开首页和访问最多的网页，访客不用等')] : [
     row('未开启', w.wordpress ? `这是 WordPress 网站，近 24 小时有 ${num(w.pages)} 次网页访问` : '最近没有看到 WordPress 的请求，其他程序的网站不要开', h('button', { class: 'btn' + (w.wordpress ? ' pri' : ''), onclick: start }, '一键加速'))],
   old, h('p', { class: 'small muted' }, '登录的人、购物车、后台、搜索和带参数的网址始终读取源站。页面按地区或账号显示不同内容、又不用 Cookie 区分的网站不要开。'));
 }
@@ -797,7 +798,7 @@ async function siteLogs(x) {
   return [bar, out, h('p', { class: 'small muted gap' }, '日志保留 7 天。网址里的密码、令牌一类参数在节点上就已打码。')];
 }
 async function siteCache(x, d) {
-  const w = await have(`sites/${x.domain}/wp`), o = x.options, KIND = { all: '全部', url: '按网址', prefix: '按目录', warm: '预热', pages: '后台有修改，自动清除网页' };
+  const w = await have(`sites/${x.domain}/wp`), o = x.options, KIND = { all: '全部', url: '按网址', prefix: '按目录', warm: '预热', pages: '后台有修改，自动清除网页', fresh: '清除后自动预热' };
   const log = h('div', {});
   const jobs = async () => { try { const list = await api(`sites/${x.domain}/jobs`); log.replaceChildren(card('清除和预热记录', '最近 20 次', list.length ? list.map(j => h('div', { class: 'row top' }, h('span', { class: 'wrap' }, h('b', {}, KIND[j.kind]), h('span', { class: 'small muted' }, ` ${cn(j.ts, { ...md, ...hm })}`), j.paths.length > 0 && h('span', { class: 'small mono muted' }, h('br'), j.paths.slice(0, 3).join('  ') + (j.paths.length > 3 ? ` 等 ${j.paths.length} 条` : ''))),
       h('span', { class: 'small right' }, j.kind === 'all' ? '已生效' : [...j.done.map(r => h('div', {}, `${r.node}：${r.n} 个文件${r.error ? '，' + r.error : ''}`)), ...j.waiting.map(n => h('div', { class: 'muted' }, `${n}：等待执行`))]))) : h('p', { class: 'small muted' }, '还没有记录'))); } catch (e) { toast(e.message, true); } };

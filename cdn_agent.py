@@ -581,6 +581,10 @@ class Quality(threading.Thread):
 
 
 # ---------- cache jobs ----------
+WARM = ("warm", "fresh")  # asked for on the page, and after clearing
+SETTLE = 2  # seconds until nginx surely uses a new configuration
+
+
 def cache_key(path):
     """The key nginx wrote at the top of a cache file."""
     try:
@@ -620,17 +624,39 @@ def purge(jobs):
     return {j["id"]: {"n": count[j["id"]]} for j in jobs}
 
 
+def drop_old(kept):
+    """nginx shows an old page while it fetches a newer one, however old it is, and keeps doing so if the newer one may not be stored
+    (the article is gone, or for members only). So remove pages that are long past their time. kept: {domain: seconds a page is valid}"""
+    n = 0
+    for base, _, names in os.walk(CACHE) if kept else ():
+        for name in names:
+            path = os.path.join(base, name)
+            with contextlib.suppress(OSError):
+                age = time.time() - os.stat(path).st_mtime  # nginx writes a new file each time
+                if age > min(kept.values()) + c.WP_OLD:
+                    group, _, key = cache_key(path).partition("|")
+                    if group.startswith("w") and age > kept.get(key.split("/")[0], float("inf")) + c.WP_OLD:
+                        os.unlink(path)
+                        n += 1
+    return n
+
+
 def warm(job, port=443):
     """Fetch addresses through this machine's own nginx so that they are cached."""
-    good, bad = 0, ""
+    good, bad, auto = 0, "", job["kind"] == "fresh"
+    end = time.monotonic() + (90 if auto else 7200)  # nobody asked for it, so it must not keep other jobs waiting
+    if auto:
+        time.sleep(SETTLE)
     ctx = ssl._create_unverified_context()  # connects to 127.0.0.1 only
-    for path in job["paths"]:
+    todo = [(p, "cdn-warm") for p in job["paths"]]
+    while todo and time.monotonic() < end:
+        path, ua = todo.pop(0)
         try:
             raw = socket.create_connection(("127.0.0.1", port), 10)
-            raw.settimeout(60)
-            conn = http.client.HTTPConnection(job["domain"], timeout=60)
+            raw.settimeout(20 if auto else 60)
+            conn = http.client.HTTPConnection(job["domain"])
             conn.sock = ctx.wrap_socket(raw, server_hostname=job["domain"])
-            conn.request("GET", quote(path, safe="/%?=&~!@$'()*+,;:"), headers={"User-Agent": "cdn-warm"})
+            conn.request("GET", quote(path, safe="/%?=&~!@$'()*+,;:"), headers={"User-Agent": ua})
             r = conn.getresponse()
             size = 0
             while (chunk := r.read(65536)) and size < 500 << 20:
@@ -638,8 +664,10 @@ def warm(job, port=443):
             cache = r.getheader("X-Cache")
             conn.close()
             if r.status == 200 and cache not in (None, "DEV", "BYPASS"):
-                good += 1
-            else:
+                good += ua == "cdn-warm"
+                if ua == "cdn-warm" and re.search(c.WP_PAGE, path.split("?")[0]):
+                    todo.insert(0, (path, "cdn-warm Mobile"))  # phones have a copy of their own
+            elif not (auto and r.status in (200, 301, 302, 404, 410)):  # an article that was removed is no trouble
                 bad = bad or f"{path} {'不在缓存范围内' if r.status == 200 else '返回 ' + str(r.status)}"
         except (OSError, http.client.HTTPException) as exc:
             bad = bad or f"{path} {exc}"
@@ -651,6 +679,7 @@ class Jobs(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.queue, self.seen, self.results, self.lock, self.wake = [], set(), {}, threading.Lock(), threading.Event()
+        self.kept, self.swept = dict, 0  # kept: which sites have pages in the cache, see drop_old
 
     def add(self, jobs):
         """-> True when something new was queued"""
@@ -658,7 +687,7 @@ class Jobs(threading.Thread):
         with self.lock:
             for j in jobs:
                 job = {"id": int(j["id"]), "domain": c.clean_domain(j["domain"]), "kind": j["kind"], "paths": [str(p) for p in j["paths"]][:100]}
-                if job["id"] not in self.seen and job["kind"] in ("url", "prefix", "warm", "pages"):
+                if job["id"] not in self.seen and job["kind"] in ("url", "prefix", "warm", "pages", "fresh"):
                     self.seen.add(job["id"])
                     self.queue.append(job)
                     new = True
@@ -667,22 +696,25 @@ class Jobs(threading.Thread):
 
     def step(self):
         with self.lock:
-            n = next((i for i, j in enumerate(self.queue) if j["kind"] == "warm"), len(self.queue)) or min(1, len(self.queue))
+            n = next((i for i, j in enumerate(self.queue) if j["kind"] in WARM), len(self.queue)) or min(1, len(self.queue))
             now, self.queue = self.queue[:n], self.queue[n:]
         if not now:
             return False
-        done = {now[0]["id"]: warm(now[0])} if now[0]["kind"] == "warm" else purge(now)
+        done = {now[0]["id"]: warm(now[0])} if now[0]["kind"] in WARM else purge(now)
         with self.lock:
             self.results.update(done)
         return True
 
     def run(self):
         while True:
-            self.wake.wait()
+            self.wake.wait(600)
             self.wake.clear()
             try:
                 while self.step():
                     pass
+                if time.monotonic() - self.swept > 600:
+                    self.swept = time.monotonic()
+                    drop_old(self.kept())
             except (OSError, ValueError, KeyError) as exc:
                 log("cache job failed:", exc)
 
@@ -1217,6 +1249,7 @@ class Agent:
         self.state = json.loads(read(STATE) or "{}")
         self.quality = Quality()
         self.health, self.issuer, self.jobs = Health(self.quality.add), Issuer(), Jobs()
+        self.jobs.kept = self.kept
         self.domains, self.own, self.applied, self.error, self.upload = [], set(), None, None, []
         self.reload_due, self.guard, self.catch_all = False, Guard(self.state), None
         self.copies, self.done = Copies(), None  # done: what the configuration in use was made from
@@ -1314,6 +1347,11 @@ class Agent:
         self.health.sites = sites
         self.certbot(resp, primary)
         return before != (self.applied, self.error)
+
+    def kept(self):
+        """While the origin is down, old pages are all there is, so those sites are left out."""
+        fine = {d for d, r in self.health.result.items() if r["code"] and r["code"] < 500}
+        return {x["domain"]: x["options"]["wp_page"] for x in self.health.sites if x["options"]["wp_page"] and x["domain"] in fine}
 
     def live(self):
         return {p: stamp(p) for d in self.domains for p in (f"{LIVE}/{d}/fullchain.pem", f"{LIVE}/{d}/privkey.pem")}

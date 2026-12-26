@@ -64,6 +64,8 @@ OPTION_NAMES = {
 GUARD = {"on": True, "ban": True, "day_gb": None, "month": True, "allow": []}
 GONE = {"del": "已清理 {} 的证书", "kept": "{} 的证书不是面板申请的，或者这台机器上还有别的程序在用，已保留"}
 WP_JOBS = (1, 11, 0)  # first version of the node program that caches pages of WordPress
+WP_FRESH = (1, 13, 0)  # ... that fetches them again after clearing
+FRESH_FOR = 3600  # later than that, visitors have done it
 # What an editor sends when something visible changes. The answer 2xx of the API is proof enough that it was allowed.
 WP_API = re.compile(r"(/wp-json|(^|&)rest_route=)/(wp/v2/(?!users|settings|search|media|block-renderer|plugins)[a-z_-]+(/[0-9A-Za-z_%/-]+)?|wc/v\d/products(/\d+)?)/?(&|$)")
 WP_FORM = re.compile(r"/wp-admin/(post|edit|edit-tags|term|nav-menus|widgets|options|options-[a-z]+|themes|customize|comment|edit-comments|plugins|upload)\.php$")
@@ -731,6 +733,23 @@ class Panel:
             self.s.run("INSERT INTO jobs(ts,domain,kind,paths,done) VALUES(?,?,'all','[]','{}')", now(), domain)
             self.s.bump()
             self.s.event(actor, f"清除全部缓存 {domain}")
+            self._fresh(domain)
+
+    def _fresh(self, domain):
+        """After clearing: have the start page and the most read ones fetched again, so that no visitor has to wait for them."""
+        if not self.site(domain)["options"]["wp_page"]:
+            return
+        rows = self.s.all("SELECT path FROM requests WHERE domain=? AND ts>? AND page AND NOT bot AND status=200 AND query='' GROUP BY path ORDER BY count(*) DESC, path LIMIT 60", domain, now() - KEEP_LOGS)
+        top = [r["path"] for r in rows if r["path"] != "/" and len(r["path"]) < 400 and re.search(c.WP_PAGE, unquote(r["path"]))][:9]
+        self.s.run("DELETE FROM jobs WHERE domain=? AND kind='fresh' AND done='{}'", domain)  # saved twice in a row: once is enough
+        self.s.run("INSERT INTO jobs(ts,domain,kind,paths,done) VALUES(?,?,'fresh',?,'{}')", now(), domain, json.dumps(["/", *top]))
+
+    def _takes(self, node, job, nodes):
+        """Whether this job is for this node"""
+        if job["kind"] == "fresh":  # only where visitors are; behind a proxy of Cloudflare that could be any
+            here = {n["ip"] for n in nodes} & set(self.dns.view(job["domain"])[0] or [])
+            return cdn_graph.Graphs.version(node) >= WP_FRESH and job["ts"] > now() - FRESH_FOR and (not here or node["ip"] in here)
+        return job["kind"] != "pages" or cdn_graph.Graphs.version(node) >= WP_JOBS
 
     def add_job(self, domain, raw, actor):
         """Clear single addresses or a directory, or fetch addresses in advance."""
@@ -761,7 +780,7 @@ class Panel:
         nodes = {str(n["id"]): n for n in self.s.all("SELECT * FROM nodes")}
         return [{"ts": j["ts"], "kind": j["kind"], "paths": json.loads(j["paths"]),
                  "done": [{"node": nodes[i]["name"], **r} for i, r in json.loads(j["done"]).items() if i in nodes],
-                 "waiting": [] if j["kind"] == "all" else [n["name"] for i, n in nodes.items() if (j["kind"] != "pages" or cdn_graph.Graphs.version(n) >= WP_JOBS) and n["token_hash"] and n["created"] <= j["ts"] and i not in json.loads(j["done"])]}
+                 "waiting": [] if j["kind"] == "all" else [n["name"] for i, n in nodes.items() if self._takes(n, j, nodes.values()) and n["token_hash"] and n["created"] <= j["ts"] and i not in json.loads(j["done"])]}
                 for j in self.s.all("SELECT * FROM jobs WHERE domain=? ORDER BY id DESC LIMIT 20", domain)]
 
     def dev_mode(self, domain, on, actor):
@@ -1047,7 +1066,7 @@ class Panel:
         self._job_results(node, body.get("jobs") or {})
         resp["jobs"] = [{"id": j["id"], "domain": j["domain"], "kind": j["kind"], "paths": json.loads(j["paths"])} for j in
                         self.s.all("SELECT * FROM jobs WHERE kind<>'all' AND ts>=? AND ts>? ORDER BY id", node["created"], now() - 14 * 86400)
-                        if str(node["id"]) not in json.loads(j["done"]) and (j["kind"] != "pages" or cdn_graph.Graphs.version(node) >= WP_JOBS)][:20]
+                        if str(node["id"]) not in json.loads(j["done"]) and self._takes(node, j, nodes)][:20]
         for d, how in (body.get("gone_done") or {}).items():
             if self.s.one("SELECT 1 FROM gone WHERE domain=? AND node=?", str(d), node["id"]):
                 self.s.run("DELETE FROM gone WHERE domain=? AND node=?", str(d), node["id"])
@@ -1111,6 +1130,7 @@ class Panel:
                 cached = {s["domain"] for s in self.s.sites() if s["options"]["wp_page"]}
             if domain in cached and any(self._wp_edit(r) for r in rows if r[2] == domain):
                 self.s.run("INSERT INTO jobs(ts,domain,kind,paths,done) VALUES(?,?,'pages','[]','{}')", now(), domain)
+                self._fresh(domain)
 
     def _wp_edit(self, row):
         _, _, domain, ip, method, path, query, status = row[:8]

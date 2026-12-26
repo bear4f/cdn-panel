@@ -1920,7 +1920,7 @@ class Test(unittest.TestCase):
         for v in (-1, 61, 7200, "x", True): self.assertEqual(self.req("PUT", url, {"options": {"wp_page": v}}, ck)[0], 400, v)
         self.assertEqual(self.req("PUT", url, {"options": {"wp_page": 600}}, ck)[0], 200)
         on = C.render_site(self.panel.site("a.example.com"), True); part = on[on.index(C.WP_PAGE):]
-        for x in ("proxy_cache_valid 200 600s;", '"w${cdn_phone}1|$host$request_uri"', "proxy_cache_bypass $cdn_wp_own $cdn_wp_args $http_authorization;", "proxy_no_cache $cdn_wp_vary $cdn_wp_own $cdn_wp_args $http_authorization;"): self.assertIn(x, part)
+        for x in ("proxy_cache_valid 200 600s;", "proxy_cache_background_update on;", '"w${cdn_phone}1|$host$request_uri"', "proxy_cache_bypass $cdn_wp_own $cdn_wp_args $http_authorization;", "proxy_no_cache $cdn_wp_vary $cdn_wp_own $cdn_wp_args $http_authorization;"): self.assertIn(x, part)
         self.assertLess(on.index("^/wp-(content"), on.index(C.WP_PAGE)); self.assertEqual(on.count("{") - on.count("}"), off.count("{") - off.count("}"))
         self.assertIn("X-Cache DEV", C.render_site({**self.panel.site("a.example.com"), "options": {"wp_page": 600, "dev_until": 2**39}}, True).split(C.WP_PAGE)[1])
         for m in ("$cdn_wp_own", "$cdn_wp_args", "$cdn_phone", "$cdn_wp_vary"): self.assertEqual(C.http_conf().count(f" {m} {{"), 1)
@@ -1934,7 +1934,7 @@ class Test(unittest.TestCase):
         def go(method, path, status, ip="203.0.113.5", query="", domain="a.example.com"):
             self.store.run("DELETE FROM jobs"); self.panel._requests(1, [[time.time(), domain, ip, method, path, query, status, 10, 1, "", "", "Mozilla/5.0", "", 0, "HTTP/2.0"]], {"a.example.com", "b.example.com"})
             return [j["kind"] for j in self.store.all("SELECT * FROM jobs")]
-        yes = ["pages"]
+        yes = ["pages", "fresh"]
         for m, p, s, q in (("POST", "/wp-json/wp/v2/posts/12", 200, "_locale=user"), ("POST", "/blog/wp-json/wp/v2/pages", 201, ""), ("PUT", "/wp-json/wp/v2/global-styles/9", 200, ""), ("DELETE", "/wp-json/wp/v2/posts/12", 200, ""),
                            ("POST", "/index.php", 200, "rest_route=/wp/v2/posts/12&_locale=user"), ("POST", "/wp-json/wc/v3/products/4", 200, "")): self.assertEqual(go(m, p, s, query=q), yes, p + q)
         for m, p, s, q in (("POST", "/wp-json/wp/v2/posts/12", 401, ""), ("GET", "/wp-json/wp/v2/posts/12", 200, ""), ("POST", "/wp-json/wp/v2/posts/12/autosaves", 200, "_locale=user"), ("POST", "/index.php", 200, "rest_route=/wp/v2/posts/12/autosaves&x=1"),
@@ -1964,6 +1964,43 @@ class Test(unittest.TestCase):
         finally: P.WP_JOBS = real
         while n1.jobs.step(): pass
         self.assertTrue(all(f.exists() for f in keep)); self.assertFalse(any(f.exists() for f in gone))
+
+    def test_wp_fetched_again(self):
+        """After clearing, the nodes that visitors use fetch the start page and the most read ones."""
+        ck = self.login(); self.panel.save_site(SITE, "t"); host = "a.example.com"; self.req("POST", f"/api/sites/{host}/purge", {}, ck)
+        fresh = lambda: [json.loads(j["paths"]) for j in self.store.all("SELECT * FROM jobs WHERE kind='fresh' ORDER BY id")]
+        self.assertEqual(fresh(), [])  # not switched on
+        self.panel.save_site({"options": {"wp_page": 300}}, "t", host); r1, n1 = self.node("one", "192.0.2.1"); r2, n2 = self.node("two", "192.0.2.2")
+        row = lambda path, status=200, ua="Mozilla/5.0 (X11) Chrome/131.0", query="", ip="203.0.113.5": [time.time() - 60, host, ip, "GET", path, query, status, 10, 1, "", "", ua, "", 0, "HTTP/2.0"]
+        rows = [row("/top/")] * 3 + [row("/%E5%85%B3/")] * 2 + [row("/"), row("/x/", query="s=1"), row("/gone/", 404), row("/moved/", 301), row("/cart/"), row("/wp-admin/"), row("/bot/", ua="curl/8.0", ip="203.0.113.9")] + [row(f"/p{i:02}/") for i in range(20)]
+        self.panel._requests(1, rows, {host}); self.store.run("DELETE FROM jobs")
+        for _ in range(2): self.req("POST", f"/api/sites/{host}/purge", {}, ck)
+        self.assertEqual(fresh(), [["/", "/top/", "/%E5%85%B3/"] + [f"/p{i:02}/" for i in range(7)]])
+        real, asked = A.warm, []
+        def run(n): n.sync(); n.sync(); q = [j["kind"] for j in n.jobs.queue]; n.jobs.queue.clear(); n.jobs.seen.clear(); return q
+        wait = lambda: next(j["waiting"] for j in self.req("GET", f"/api/sites/{host}/jobs", cookie=ck)[1] if j["kind"] == "fresh")
+        self.panel.dns.result = {host: ["192.0.2.2"]}; self.assertEqual((run(n1), run(n2), wait()), ([], ["fresh"], ["two"]))
+        self.panel.dns.result = {host: ["104.16.0.1"]}; self.assertEqual((run(n1), run(n2), wait()), (["fresh"], ["fresh"], ["one", "two"]))
+        self.store.run("UPDATE jobs SET ts=ts-7200"); self.store.run("UPDATE nodes SET created=created-9000"); self.assertEqual((run(n2), wait()), ([], [])); self.store.run("UPDATE jobs SET ts=ts+7200")
+        real_v, P.WP_FRESH = P.WP_FRESH, (99, 0, 0)
+        try: self.assertEqual((run(n2), wait()), ([], []))
+        finally: P.WP_FRESH = real_v
+        try:
+            A.warm = lambda job: asked.append(job["paths"]) or {"n": 10}
+            n2.sync(); n2.sync()
+            while n2.jobs.step(): pass
+            n2.sync()
+        finally: A.warm = real
+        self.assertEqual((len(asked), wait()), (1, ["one"]))
+
+    def test_old_pages_leave(self):
+        self.panel.save_site(SITE, "t"); self.panel.save_site({"options": {"wp_page": 300}}, "t", "a.example.com"); r1, n1 = self.node("one", "192.0.2.1"); n1.sync(); A.CACHE = str(r1 / "cache")
+        def put(name, key, age):
+            f = Path(A.CACHE) / name; f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(b"\x05\nKEY: " + key.encode() + b"\nHTTP/1.1 200 OK\r\n\r\n"); os.utime(f, (time.time() - age,) * 2); return f
+        late = C.WP_OLD + 400; keep = [put("1", "w1|a.example.com/", late - 200), put("2", "v1|a.example.com/a.css", late), put("3", "w1|b.example.com/", late)]; old = put("4", "wm1|a.example.com/x/", late)
+        for code, want in ((0, {}), (502, {}), (404, {"a.example.com": 300}), (200, {"a.example.com": 300})):
+            n1.health.result = {"a.example.com": {"code": code}}; self.assertEqual(n1.jobs.kept(), want)
+        self.assertEqual((A.drop_old({}), A.drop_old(n1.jobs.kept()), old.exists(), [f.exists() for f in keep]), (0, 1, False, [True] * 3))
 
     def test_speed(self):
         ck = self.login(); self.panel.save_site(SITE, "t"); self.panel.add_node({"name": "one", "ip": "192.0.2.1"}, "t"); url = "/api/sites/a.example.com/speed"

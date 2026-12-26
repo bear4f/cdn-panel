@@ -3,6 +3,7 @@
     python3 tests/cache_test.py
 """
 import http.client
+import json
 import os
 import re
 import shutil
@@ -21,7 +22,7 @@ import cdn_common as C
 
 HOST, TLS, ORIGIN = "blog.example.com", 19443, 19480
 PC, PHONE = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0", "Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile"
-seen, down = [], threading.Event()
+seen, down, slow, gone = [], threading.Event(), threading.Event(), threading.Event()
 
 
 class Blog(BaseHTTPRequestHandler):
@@ -34,10 +35,12 @@ class Blog(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length") or 0)
         sent = self.rfile.read(size).decode()
         seen.append((self.command, self.path))
+        if slow.is_set():
+            time.sleep(2)
         who = "member" if "logged_in" in (self.headers.get("Cookie") or "") else "guest"
         body = f"{len(seen)} {who} {'phone' if 'Mobile' in self.headers['User-Agent'] else 'pc'} {sent}".encode()
         path = self.path.split("?")[0]
-        code = 404 if path == "/gone/" else 206 if self.headers.get("Range") else 200
+        code = 404 if path == "/gone/" or gone.is_set() and path == "/hello-2/" else 206 if self.headers.get("Range") else 200
         self.send_response(code)
         self.send_header("Content-Type", "text/css" if path.endswith(".css") else "text/html; charset=UTF-8")
         self.send_header("Content-Length", str(len(body)))
@@ -140,7 +143,41 @@ def main():
         A.purge([{"id": 9, "domain": HOST, "kind": "url", "paths": ["/hello-2/"]}])
         same(two("/hello-2/"), ("MISS", "HIT"), "clearing one address")
         time.sleep(6)
-        same(ask("/hello-2/")[1], "EXPIRED", "asked for again after its time")
+        slow.set()
+        old, start = ask("/wp-content/a.css")[2], time.monotonic()
+        n, (code, state, text) = len(seen), ask("/hello-2/")
+        same((code, state, time.monotonic() - start < 1), (200, "STALE", True), "after its time a page is shown at once")
+        same(ask("/hello-2/")[1:], ("UPDATING", text), "also to the next visitor, while the new one is on its way")
+        time.sleep(2.5)
+        code, state, new = ask("/hello-2/")
+        same((state, new != text, len(seen) - n), ("HIT", True, 1), "and then the new one, fetched once")
+        time.sleep(.5)
+        took = [r["d"] for r in map(json.loads, Path(d, "a.log").read_text().splitlines()) if r["c"] == "STALE"]
+        same((len(took), took[0] < 1), (1, True), f"the log has the time of the visitor, not of the origin: {took}")
+        same(ask("/slow-one/")[1], "MISS", "a page that is not there has to be waited for")
+        took = [r["d"] for r in map(json.loads, Path(d, "a.log").read_text().splitlines()) if r["u"] == "/slow-one/"]
+        same(took[0] >= 2, True, f"and the log says so: {took}")
+        slow.clear()
+
+        # what the node does after clearing
+        A.SETTLE = 0
+        A.purge([{"id": 10, "domain": HOST, "kind": "pages", "paths": []}])
+        done = A.warm({"id": 11, "domain": HOST, "kind": "fresh", "paths": ["/", "/hello-2/", "/gone/"]}, TLS)
+        same(done, {"n": 2}, "fetched again, an article that is gone is no trouble")
+        same([ask(p, ua)[1] for p in ("/", "/hello-2/") for ua in (PC, PHONE)], ["HIT"] * 4, "for computers and phones")
+
+        # the newer answer may not be kept: the old page must not stay for ever
+        time.sleep(6)
+        gone.set()
+        same([(ask("/hello-2/")[:2], time.sleep(1))[0] for _ in range(2)], [(200, "STALE")] * 2, "a page that was removed is still shown")
+        same(A.drop_old({HOST: 4}), 0, "for some hours")
+        for f in Path(A.CACHE).rglob("*"):
+            if f.is_file():
+                os.utime(f, (time.time() - C.WP_OLD - 9,) * 2)
+        same((A.drop_old({}), A.drop_old({"other.example.com": 4}), A.drop_old({HOST: 4}) > 2), (0, 0, True), "then it is dropped, only where the origin works")
+        same((ask("/hello-2/")[0], ask("/wp-content/a.css")[1:]), (404, ("HIT", old)), "and files stay")
+        gone.clear()
+        same(two("/hello-2/"), ("MISS", "HIT"), "there again")
         time.sleep(6)
         down.set()
         origin.shutdown()

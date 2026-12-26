@@ -215,3 +215,4 @@ form.stackf>.savebar{display:none}form.stackf.dirty>.savebar{position:sticky;bot
 .jumps{top:52px;margin:-18px -14px 14px;padding:10px 14px}.main .card{scroll-margin-top:66px}.main:has(.jumps) .card{scroll-margin-top:120px}form.stackf.dirty>.savebar{bottom:calc(70px + env(safe-area-inset-bottom));padding-left:14px}
 .card{padding:16px}.flush{padding:0}.chart svg{height:220px}
 }
+.row>select.fit{width:auto;flex:none}

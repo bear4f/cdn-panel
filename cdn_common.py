@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import quote, unquote
 
-VERSION = "1.12.0"  # same as the VERSION file
+VERSION = "1.13.0"  # same as the VERSION file
 # Public DNS servers of the three mainland carriers, used only to measure latency and loss.
 PING_TARGETS = {"telecom": ("202.96.128.86", "202.96.209.133"), "unicom": ("221.5.88.88", "202.102.128.68"),
                 "mobile": ("211.136.192.6", "221.179.155.161")}
@@ -86,6 +86,7 @@ def clean_bool(value):
 WP_PAGE = (r"^/(?!(.*/)?(wp-(admin|includes|content|json|login|cron|signup|activate|mail)|cart|checkout|my-account|account|user|users|member|members|profile"
            r"|dashboard|login|logout|register|signin|signup|search|feed|embed)([/.]|$))(?!(.*/)?\.)(.*/)?([^/.]*|[^/]*\.html?|index\.php(/[^.]*)?)$")
 WP_TTL = (0, 60, 300, 600, 1800, 3600)
+WP_OLD = 6 * 3600  # how long after its time a page may still be shown while a newer one is fetched; forms in a page stop working after 12 hours
 ACTIONS = ("redirect301", "redirect302", "cache", "bypass", "block")
 BROWSER_TTL = (0, 3600, 14400, 86400, 604800, 2592000)
 DEFAULTS = {
@@ -445,6 +446,10 @@ map $upstream_http_vary $cdn_vary {{ default 1; "" 0; "~*^[ ,]*accept-encoding[ 
 map $http_cookie $cdn_wp_own {{ default $cdn_login; "~*(cart|wp-|wordpress_|wp_|member|account|currency)" 1; }}
 map $args $cdn_wp_args {{ default 1; "" 0; "~^((p|page_id|cat|paged|page|tag|author|m|cpage)=[0-9A-Za-z_%-]*(&|$))+$" 0; }}
 map $http_user_agent $cdn_phone {{ default ""; "~(Mobile|Android|Silk/|Kindle|BlackBerry|Opera Mini|Opera Mobi)" m; }}
+# nginx writes the log only after a page has also been renewed in the background. For those answers, note the time when the visitor got the page.
+map $server_name $cdn_took {{ default $request_time; }}
+map $upstream_cache_status $cdn_early {{ default ""; STALE $cdn_took; }}
+map $cdn_early $cdn_none {{ default ""; }}
 map $upstream_http_vary $cdn_wp_vary {{ default 1; "~*^[ ,]*((accept-encoding|cookie|user-agent)[ ,]*)*$" 0; }}
 """
 
@@ -1006,7 +1011,7 @@ def _guards(site, uid, level, token, tuned, waf, graphs=()):
 def _log_format(uid, act):
     return (f"log_format cdn_log_{uid} escape=json '{{\"t\":$msec,\"h\":\"$server_name\",\"s\":\"$status\",\"b\":$body_bytes_sent,"
             "\"c\":\"$upstream_cache_status\",\"i\":\"$remote_addr\",\"m\":\"$request_method\",\"u\":\"$request_uri\",\"r\":\"$http_referer\","
-            f"\"a\":\"$http_user_agent\",\"d\":$request_time,\"o\":\"$upstream_status\",\"p\":\"$server_protocol\",\"x\":\"{act}\"}}';")
+            f"\"a\":\"$http_user_agent\",\"d\":$cdn_took,\"o\":\"$upstream_status\",\"p\":\"$server_protocol\",\"x\":\"{act}\"}}';")
 
 
 def _proxy(site):
@@ -1139,6 +1144,8 @@ def render_site(raw, has_cert, acme_proxy=None, cert_dir="/etc/cdn-node/certs", 
         own = " $cdn_wp_own $cdn_wp_args $http_authorization" if wp else " $cdn_login $http_authorization" if page else ""
         skip = f"\n        proxy_cache_bypass{own};" if own else ""
         skip += f"\n        proxy_ignore_headers Vary;\n        proxy_no_cache {'$cdn_wp_vary' if wp else '$cdn_vary'}{own};"
+        if wp:  # never let a visitor wait for a page that is there; an empty header is not sent, it only makes nginx look at the clock
+            ttl += "\n        proxy_cache_background_update on;\n        add_header X-Took $cdn_none;"
         kind = "w${cdn_phone}" if wp else "v"  # pages of WordPress are cleared on their own after every change
         return f"""    location {match} {{
 {proxy}
